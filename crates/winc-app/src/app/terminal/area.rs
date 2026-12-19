@@ -433,7 +433,10 @@ impl App {
             self.forget_terminal_tab(id);
         }
         self.tidy_terminal_groups();
-        if self.terminal.tab_count() == 0 && self.terminal.want.is_empty() {
+        if self.terminal.tab_count() == 0
+            && self.terminal.want.is_empty()
+            && !self.hercode_connected()
+        {
             self.terminal.client = None;
             self.terminal.ready = false;
             self.terminal.crashed = false;
@@ -445,7 +448,10 @@ impl App {
         &mut self,
         documents: &[DocumentId],
     ) -> bool {
-        if self.window.handle.is_none() || self.config.terminal_confirm_close == Some(false) {
+        if self.window.handle.is_none()
+            || self.hercode_connected()
+            || self.config.terminal_confirm_close == Some(false)
+        {
             return false;
         }
         let busy = self.terminal.groups.iter().enumerate().any(|(at, group)| {

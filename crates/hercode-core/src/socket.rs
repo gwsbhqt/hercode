@@ -152,3 +152,39 @@ pub fn ensure_server_running() -> Option<PathBuf> {
 fn can_connect(sock: &Path) -> bool {
     UnixStream::connect(sock).is_ok()
 }
+
+/// Read the `command:` field from `~/.config/herdr-core/templates/<name>.md`.
+pub fn read_template_command(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return None;
+    }
+    let config_root = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    let path = config_root
+        .join("herdr-core")
+        .join("templates")
+        .join(format!("{name}.md"));
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if let Some((key, val)) = trimmed.split_once(':')
+            && key.trim() == "command"
+        {
+            let cmd = val.trim();
+            if !cmd.is_empty() {
+                return Some(cmd.to_owned());
+            }
+        }
+    }
+    None
+}

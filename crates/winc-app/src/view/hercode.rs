@@ -109,7 +109,7 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         } else if filter == AgentFilter::Attention && app.hercode_attention_count() > 0 {
             AMBER_ATTENTION
         } else {
-            p.text_dim
+            p.text_muted
         };
         label(frame, app, app.fonts.ui_small, (tx, pill), text, tc, clip);
     }
@@ -146,7 +146,14 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         let hovered = row.contains(mouse.0, mouse.1);
         let is_target = target.as_deref() == Some(agent.address.as_str());
         if is_target {
-            frame.rect_clipped(row, RADIUS_ROW, p.selected.alpha(0.55), clip);
+            frame.rect_clipped(row, RADIUS_ROW, p.selected.alpha(0.65), clip);
+            let bar = Rect::new(row.x + 1.0, row.y + 8.0, 2.5, (row.h - 16.0).max(0.0));
+            let bar_color = if agent.status == AgentStatus::Attention {
+                AMBER_ATTENTION
+            } else {
+                SAGE_WORKING
+            };
+            frame.rect_clipped(bar, 1.5, bar_color, clip);
         } else if hovered {
             frame.rect_clipped(row, RADIUS_ROW, p.hover, clip);
         }
@@ -202,7 +209,7 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
                 app.fonts.ui_small,
                 (addr_rect.x + 5.0, addr_rect),
                 &agent.address,
-                p.text_dim,
+                p.text_muted,
                 clip,
             );
             addr_w + 14.0
@@ -223,7 +230,7 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         let sub_color = if agent.status == AgentStatus::Attention {
             AMBER_ATTENTION
         } else {
-            p.text_dim
+            p.text_muted
         };
         label(
             frame,
@@ -236,8 +243,21 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         );
     }
 
-    // Optional template chips row (`reviewer` / `implementer` / `debugger`).
+    // Optional template chips row (`debugger` / `implementer` / `reviewer`) with clear label.
     let templates = app.hercode_templates();
+    if !templates.is_empty() {
+        let lbl_y = clip.bottom() - crate::app::hercode::AGENT_FOOTER_H - 40.0;
+        let lbl_rect = Rect::new(clip.x + 10.0, lbl_y, (clip.w - 20.0).max(0.0), 16.0);
+        label(
+            frame,
+            app,
+            app.fonts.ui_small,
+            (lbl_rect.x, lbl_rect),
+            "启动角色",
+            p.text_muted,
+            clip,
+        );
+    }
     for (i, tpl) in templates.iter().enumerate() {
         let chip = app.hercode_template_chip(i, templates.len());
         let hovered = chip.contains(mouse.0, mouse.1);
@@ -260,11 +280,19 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         );
     }
 
-    // Bottom quick-action strip (`发送选区` | `+ 子 Agent`).
+    // Bottom quick-action strip (`发给 t8` | `+ 子 Agent`).
+    let has_file = app.editor.active().is_some();
+    let send_label = match &target {
+        Some(addr) => format!("发给 {addr}"),
+        None => "发给 Agent".to_owned(),
+    };
     let send_btn = app.hercode_send_button();
     let child_btn = app.hercode_spawn_child_button();
-    for (rect, text) in [(send_btn, "发送选区"), (child_btn, "+ 子 Agent")] {
-        let hovered = rect.contains(mouse.0, mouse.1);
+    for (rect, text, enabled) in [
+        (send_btn, send_label.as_str(), has_file && target.is_some()),
+        (child_btn, "+ 子 Agent", app.hercode_connected()),
+    ] {
+        let hovered = enabled && rect.contains(mouse.0, mouse.1);
         frame.rect_clipped(
             rect,
             RADIUS_ROW,
@@ -273,14 +301,13 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         );
         let tw = frame.measure(Font::ui(app.fonts.ui_small), text);
         let tx = (rect.x + (rect.w - tw) / 2.0).round();
-        label(
-            frame,
-            app,
-            app.fonts.ui_small,
-            (tx, rect),
-            text,
-            if hovered { p.text } else { p.text_muted },
-            clip,
-        );
+        let tc = if !enabled {
+            p.text_dim
+        } else if hovered {
+            p.text
+        } else {
+            p.text_muted
+        };
+        label(frame, app, app.fonts.ui_small, (tx, rect), text, tc, clip);
     }
 }

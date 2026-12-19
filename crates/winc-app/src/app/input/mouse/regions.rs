@@ -33,6 +33,14 @@ impl App {
             return Some(hit(&self.hits.outline, x, y).map_or(Hover::None, Hover::Outline));
         }
 
+        // Agents 视图：逐项返回悬停编号，保证鼠标移过按钮/筛选/行时立刻重绘。
+        if self.panels.sidebar.view == SidebarView::Agents && y >= self.panel_rect().y {
+            if self.on_sidebar_splitter(x, y) {
+                return None;
+            }
+            return Some(self.hercode_hover_at(x, y));
+        }
+
         // 提交视图：输入框之外按绘制时记下的位置找。
         if self.commit_shown() && y >= self.panel_rect().y {
             // 分隔条由 `Target::Splitter` 处理，写全名的那一行除外（见 `on_sidebar_splitter`）。

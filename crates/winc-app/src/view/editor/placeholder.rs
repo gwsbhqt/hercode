@@ -157,6 +157,7 @@ fn draw_page(
 pub(super) fn draw_welcome(app: &mut App, frame: &mut Frame<'_>) {
     #[derive(Clone, Copy)]
     enum Icon {
+        Terminal,
         Open,
         OpenFile,
         New,
@@ -167,10 +168,14 @@ pub(super) fn draw_welcome(app: &mut App, frame: &mut Frame<'_>) {
     }
 
     // 只有 macOS 的选择器能同时选文件和目录，其他平台上打开文件和打开目录是两项。
-    let mut items = if cfg!(target_os = "macos") {
-        vec![(Icon::Open, t!("editor-welcome-open"), Action::OpenFile)]
+    let mut items = Vec::new();
+    if app.terminal_enabled() {
+        items.push((Icon::Terminal, "新建终端", Action::NewEditorTerminal));
+    }
+    if cfg!(target_os = "macos") {
+        items.push((Icon::Open, t!("editor-welcome-open"), Action::OpenFile));
     } else {
-        vec![
+        items.extend([
             (
                 Icon::OpenFile,
                 t!("editor-welcome-open-file"),
@@ -181,8 +186,8 @@ pub(super) fn draw_welcome(app: &mut App, frame: &mut Frame<'_>) {
                 t!("editor-welcome-open-folder"),
                 Action::OpenFolder,
             ),
-        ]
-    };
+        ]);
+    }
     items.extend([
         (Icon::New, t!("editor-welcome-new-file"), Action::NewFile),
         (
@@ -230,6 +235,7 @@ pub(super) fn draw_welcome(app: &mut App, frame: &mut Frame<'_>) {
         hits.push((pill, target));
 
         match icon {
+            Icon::Terminal => icons::terminal(frame, (cx, cy), color, editor),
             Icon::Open => icons::folder(frame, (cx - 7.5, cy - 6.0), true, color, editor),
             Icon::OpenFile => icons::files(frame, (cx, cy), 1.0, color, editor),
             Icon::New => icons::new_file(frame, (cx - 6.0, cy - 7.5), color, editor),

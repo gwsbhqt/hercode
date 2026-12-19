@@ -720,13 +720,15 @@ impl App {
         }
     }
 
-    /// 点击标签栏的「+」：编辑区有终端时在按钮下方弹出新建文件、新建终端的菜单，否则直接新建
-    /// 文件。
+    /// 点击标签栏的「+」：HerCode 终端优先——没有标签时直接新建持久终端，已有标签时弹出菜单
+    /// （「新建终端」在前，「新建文件」在后）。
     pub(in crate::app) fn press_new_tab(&mut self) {
         use crate::app::input::context_menu::{MenuButton, MenuTarget, menu_below};
-        let terminals = self.editor.documents.iter().any(|doc| doc.terminal);
-        if !(terminals && self.terminal_enabled()) {
+        if !self.terminal_enabled() {
             return self.new_file();
+        }
+        if self.editor.tab_count() == 0 {
+            return self.new_editor_terminal(Some("__hc_new__".to_owned()));
         }
         let button = self.tabs.new_tab;
         let (_, y) = menu_below(button);

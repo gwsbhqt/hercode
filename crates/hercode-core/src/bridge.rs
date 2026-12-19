@@ -540,6 +540,14 @@ fn worker_loop(
                             );
                         });
                 }
+                let list_hc = hc.clone();
+                let list_wake = Arc::clone(&wake);
+                let _ = thread::Builder::new()
+                    .name("hercode-hc-refresh".into())
+                    .spawn(move || {
+                        let _ = list_hc.list_terminals();
+                        list_wake();
+                    });
                 push_msg(&inbox, &*wake, FromHelper::Process { tab, name: address });
             }
             Cmd::OpenFailed {

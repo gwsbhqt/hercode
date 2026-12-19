@@ -736,7 +736,8 @@ impl App {
 
     /// 终端中是否有程序在运行、关闭前需要确认；设置中关闭了确认（`terminal.confirmClose`）时为假。
     pub(crate) fn terminal_busy(&self) -> bool {
-        self.config.terminal_confirm_close != Some(false)
+        !self.hercode_connected()
+            && self.config.terminal_confirm_close != Some(false)
             && (self.terminal.all_tabs().flat_map(TermTab::panes)).any(|t| t.busy().is_some())
     }
 
@@ -749,7 +750,7 @@ impl App {
         if self.closing.confirming.is_some() {
             return true;
         }
-        if self.config.terminal_confirm_close == Some(false) {
+        if self.hercode_connected() || self.config.terminal_confirm_close == Some(false) {
             return false;
         }
         let busy: Vec<&str> = (self.terminal.all_tabs().flat_map(TermTab::panes))
@@ -933,7 +934,9 @@ impl App {
     /// `busy` 是还在运行的程序：按设置先确认，再关掉终端 `id`（`whole` 为真时连同它所在的
     /// 整个标签）。
     fn confirm_terminal_close(&mut self, id: u16, busy: Option<String>, whole: bool) {
-        let busy = busy.filter(|_| self.config.terminal_confirm_close != Some(false));
+        let busy = busy.filter(|_| {
+            !self.hercode_connected() && self.config.terminal_confirm_close != Some(false)
+        });
         if let Some(busy) = busy
             && self.window.handle.is_some()
         {

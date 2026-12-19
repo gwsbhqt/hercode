@@ -19,7 +19,7 @@ pub(crate) const AGENT_FILTER_H: f32 = 26.0;
 /// Bottom quick-action bar height inside the Agents sidebar.
 pub(crate) const AGENT_FOOTER_H: f32 = 38.0;
 /// Optional template chip row height above the quick-action bar.
-pub(crate) const AGENT_TEMPLATE_H: f32 = 26.0;
+pub(crate) const AGENT_TEMPLATE_H: f32 = 42.0;
 /// Horizontal indent per parent → child nesting level.
 pub(crate) const AGENT_INDENT: f32 = 14.0;
 
@@ -150,24 +150,90 @@ impl App {
     }
 
     /// Currently targeted agent address (for `发送选区` and parent of `+ 子 Agent`).
+    /// Priority: explicit live selection → active attached tab → first live agent in this repo → first live agent.
     pub(crate) fn hercode_target(&self) -> Option<String> {
+        let agents = self.hercode_agents();
+        let is_live = |addr: &str| {
+            agents
+                .iter()
+                .any(|a| a.address == addr && a.status != AgentStatus::Finished)
+        };
         let selected = target_address_slot()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(addr) = selected {
+        if let Some(addr) = selected.filter(|a| is_live(a)) {
             return Some(addr);
         }
         if let Some(active_tab) = self.terminal.tabs.get(self.terminal.active)
             && let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr())
             && let Some(addr) = h.address_of(active_tab.id)
+            && is_live(&addr)
         {
             return Some(addr);
         }
-        self.hercode_agents()
+        let repo_root = self
+            .editor
+            .root()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let repo_name = self.hercode_repo_name().unwrap_or_default();
+        if let Some(here) = agents.iter().find(|a| {
+            a.status != AgentStatus::Finished
+                && ((!repo_name.is_empty() && a.label_value("hercode.repo") == Some(&repo_name))
+                    || (!repo_root.is_empty() && a.cwd.starts_with(&repo_root)))
+        }) {
+            return Some(here.address.clone());
+        }
+        agents
             .into_iter()
             .find(|a| a.status != AgentStatus::Finished)
             .map(|a| a.address)
+    }
+
+    /// Map `(x, y)` inside the Agents sidebar to a stable hover token for instant redraws.
+    pub(crate) fn hercode_hover_at(&self, x: f32, y: f32) -> Hover {
+        if self.hercode_refresh_button().contains(x, y) {
+            return Hover::Agents(1);
+        }
+        if self.hercode_new_button().contains(x, y) {
+            return Hover::Agents(2);
+        }
+        if self.hercode_send_button().contains(x, y) {
+            return Hover::Agents(3);
+        }
+        if self.hercode_spawn_child_button().contains(x, y) {
+            return Hover::Agents(4);
+        }
+        for i in 0..AgentFilter::ALL.len() {
+            if self.hercode_filter_rect(i).contains(x, y) {
+                return Hover::Agents(10 + i);
+            }
+        }
+        let templates = self.hercode_templates();
+        for i in 0..templates.len() {
+            if self.hercode_template_chip(i, templates.len()).contains(x, y) {
+                return Hover::Agents(30 + i);
+            }
+        }
+        let list_bottom = self.hercode_list_bottom();
+        let rows = self.hercode_agent_rows();
+        for i in 0..rows.len() {
+            let row = self.hercode_agent_row(i);
+            if row.bottom() > list_bottom {
+                break;
+            }
+            if row.contains(x, y) {
+                if self.hercode_row_kill_button(row).contains(x, y) {
+                    return Hover::Agents(1000 + i * 4 + 2);
+                }
+                if self.hercode_row_stop_button(row).contains(x, y) {
+                    return Hover::Agents(1000 + i * 4 + 1);
+                }
+                return Hover::Agents(1000 + i * 4);
+            }
+        }
+        Hover::None
     }
 
     /// Switch sidebar to the Agents view and ensure `herdr-core` is connected.
@@ -325,7 +391,7 @@ impl App {
 
     pub(crate) fn hercode_template_chip(&self, idx: usize, count: usize) -> Rect {
         let panel = self.panel_rect();
-        let y = panel.bottom() - AGENT_FOOTER_H - AGENT_TEMPLATE_H + 2.0;
+        let y = panel.bottom() - AGENT_FOOTER_H - 22.0;
         let total = (panel.w - 16.0).max(0.0);
         let gap = 4.0;
         let n = count.max(1) as f32;
@@ -417,7 +483,7 @@ impl App {
         self.flash(format!("已发送 {loc} → {target}"));
     }
 
-    /// Spawn a child persistent terminal under the currently targeted agent.
+    /// Spawn a child persistent terminal under the currently targeted agent directly via `hc` RPC.
     pub(in crate::app) fn hercode_spawn_child(&mut self, template: Option<&str>) {
         let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) else {
             self.flash("未连接到 herdr-core (hc)");
@@ -428,26 +494,21 @@ impl App {
             .editor
             .root()
             .map(|p| p.to_string_lossy().into_owned());
-        let argv = template.map(|tpl| {
-            let parent_flag = parent
-                .as_deref()
-                .map(|p| format!("--parent {p}"))
-                .unwrap_or_default();
-            let cwd_flag = cwd
-                .as_deref()
-                .map(|c| format!("--cwd '{}'", c.replace('\'', "'\\''")))
-                .unwrap_or_default();
-            vec![
-                "/bin/sh".to_owned(),
-                "-c".to_owned(),
-                format!("hc run --bg {parent_flag} {cwd_flag} {tpl}"),
-            ]
-        });
+        let argv = match template {
+            Some(tpl) => {
+                let Some(cmd) = hercode_core::socket::read_template_command(tpl) else {
+                    self.flash(format!("模板 {tpl} 缺少 command 字段"));
+                    return;
+                };
+                Some(vec!["/bin/sh".to_owned(), "-lc".to_owned(), cmd])
+            }
+            None => None,
+        };
         let name = template.map(str::to_owned);
         h.spawn_child_agent(parent.clone(), name, cwd, argv);
         let msg = match (template, parent) {
-            (Some(t), Some(p)) => format!("已在 {p} 下启动模板 {t}"),
-            (Some(t), None) => format!("已启动模板 {t}"),
+            (Some(t), Some(p)) => format!("已在 {p} 下启动 {t}"),
+            (Some(t), None) => format!("已启动 {t}"),
             (None, Some(p)) => format!("已在 {p} 下新建子终端"),
             (None, None) => "已新建持久终端".to_owned(),
         };
@@ -494,7 +555,7 @@ impl App {
         let rows = self.hercode_agent_rows();
         for (i, item) in rows.iter().enumerate() {
             let row = self.hercode_agent_row(i);
-            if row.y > list_bottom {
+            if row.bottom() > list_bottom {
                 break;
             }
             if !row.contains(x, y) {

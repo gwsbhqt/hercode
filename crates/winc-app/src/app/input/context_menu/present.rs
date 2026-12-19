@@ -1032,8 +1032,8 @@ impl App {
             }
             MenuTarget::NewTab => {
                 let mut entries = vec![
-                    MenuEntry::Item(MenuCommand::NewUntitled, true),
                     MenuEntry::Item(MenuCommand::NewEditorTerminal, true),
+                    MenuEntry::Item(MenuCommand::NewUntitled, true),
                 ];
                 // 能选的 shell 不止一个时在下面列出，选一个用它新建终端。
                 let shells = self.terminal_shell_list().len();
