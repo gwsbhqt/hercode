@@ -2,6 +2,8 @@
 
 pub(super) mod host_env;
 
+use hercode_core::bridge::{TabBackend, TerminalPoll};
+
 use super::*;
 use crate::app::NoticeKind;
 use crate::app::terminal::python::TermPython;
@@ -112,6 +114,92 @@ impl App {
         )
     }
 
+    /// Connect (or reconnect) `herdr-core` (`hc`) without dropping any existing local `winc-pty`
+    /// connection. Returns `true` when `hc` is connected.
+    pub(in crate::app) fn connect_hercode(&mut self) -> bool {
+        if self.hercode_connected() {
+            return true;
+        }
+        if std::env::var_os("HERCODE_LOCAL_PTY").is_some() {
+            return false;
+        }
+        let proxy = self.link.proxy.clone();
+        let wake = move || {
+            if let Some(proxy) = &proxy {
+                let _ = proxy.send_event(UserEvent::Terminal);
+            }
+        };
+        let Ok(bridge) = hercode_core::HcBridge::start(wake) else {
+            return false;
+        };
+        bridge.send(&ToHelper::Theme(theme_colors(&self.terminal_palette())));
+        if let Some(client) = &mut self.terminal.client {
+            client.set_herdr(Some(bridge));
+        } else {
+            self.terminal.client = Some(TerminalClient::from_herdr(bridge));
+        }
+        if self.waiting_for_agent() {
+            let shell = self.format.formatter.shell().clone();
+            self.spawn_blocking_then(UserEvent::TerminalEnvironment, move || shell.resolve());
+        }
+        self.terminal.error = None;
+        true
+    }
+
+    /// Ensure the ephemeral local `winc-pty` helper is running (used for bottom/side dock
+    /// terminals, run configurations, and fallback when `hc` is unavailable).
+    fn ensure_local_terminal_client(&mut self) -> bool {
+        if self
+            .terminal
+            .client
+            .as_ref()
+            .is_some_and(TerminalClient::has_local)
+        {
+            return true;
+        }
+        #[cfg(windows)]
+        if !crate::windows::has_conpty() {
+            self.terminal.error = Some(winc_i18n::t!("terminal-needs-conpty").into());
+            return false;
+        }
+        let Some(path) = helper_path() else {
+            eprintln!("winc: 未找到 winc-pty（开发环境下请先运行 cargo build -p winc-pty）");
+            self.terminal.error = Some(winc_i18n::t!("terminal-helper-missing").into());
+            return false;
+        };
+        let proxy = self.link.proxy.clone();
+        let wake = move || {
+            if let Some(proxy) = &proxy {
+                let _ = proxy.send_event(UserEvent::Terminal);
+            }
+        };
+        match Client::start(&path, wake) {
+            Ok(local) => {
+                local.send(&ToHelper::Theme(theme_colors(&self.terminal_palette())));
+                if let Some(client) = &mut self.terminal.client {
+                    client.set_local(Some(local));
+                } else {
+                    self.terminal.client = Some(TerminalClient::from_local(local));
+                }
+                // 与辅助进程握手并行，不阻塞界面。ssh 必须在进程启动前拿到代理套接字。
+                if self.waiting_for_agent() {
+                    let shell = self.format.formatter.shell().clone();
+                    self.spawn_blocking_then(UserEvent::TerminalEnvironment, move || {
+                        shell.resolve()
+                    });
+                }
+                self.terminal.error = None;
+                true
+            }
+            Err(error) => {
+                let error = error.to_string();
+                self.terminal.error =
+                    Some(winc_i18n::t!("terminal-helper-start-failed", error = error));
+                false
+            }
+        }
+    }
+
     /// 启动辅助进程（已经在跑时什么也不做）。
     ///
     /// 终端标签在握手以后、知道面板尺寸时再建
@@ -121,49 +209,10 @@ impl App {
         if self.terminal.client.is_some() {
             return;
         }
-        #[cfg(windows)]
-        if !crate::windows::has_conpty() {
-            self.terminal.error = Some(winc_i18n::t!("terminal-needs-conpty").into());
+        if self.connect_hercode() {
             return;
         }
-        let proxy = self.link.proxy.clone();
-        let wake = move || {
-            if let Some(proxy) = &proxy {
-                let _ = proxy.send_event(UserEvent::Terminal);
-            }
-        };
-        if std::env::var_os("HERCODE_LOCAL_PTY").is_none()
-            && let Ok(bridge) = hercode_core::HcBridge::start(wake.clone())
-        {
-            bridge.send(&ToHelper::Theme(theme_colors(&self.terminal_palette())));
-            self.terminal.client = Some(TerminalClient::Herdr(bridge));
-            self.terminal.error = None;
-            return;
-        }
-        let Some(path) = helper_path() else {
-            eprintln!("winc: 未找到 winc-pty（开发环境下请先运行 cargo build -p winc-pty）");
-            self.terminal.error = Some(winc_i18n::t!("terminal-helper-missing").into());
-            return;
-        };
-        match Client::start(&path, wake) {
-            Ok(client) => {
-                client.send(&ToHelper::Theme(theme_colors(&self.terminal_palette())));
-                self.terminal.client = Some(TerminalClient::Local(client));
-                // 与辅助进程握手并行，不阻塞界面。ssh 必须在进程启动前拿到代理套接字。
-                if self.waiting_for_agent() {
-                    let shell = self.format.formatter.shell().clone();
-                    self.spawn_blocking_then(UserEvent::TerminalEnvironment, move || {
-                        shell.resolve()
-                    });
-                }
-                self.terminal.error = None;
-            }
-            Err(error) => {
-                let error = error.to_string();
-                self.terminal.error =
-                    Some(winc_i18n::t!("terminal-helper-start-failed", error = error));
-            }
-        }
+        self.ensure_local_terminal_client();
     }
 
     /// 把等着发出去的新尺寸发出去（上一个尺寸的帧回来了，或者等待时间已到）；返回下一次
@@ -355,10 +404,13 @@ impl App {
             self.start_run(config);
             return;
         }
-        let (cwd, name, old, shell) =
+        let (cwd, name, old, mut shell) =
             (tab.cwd.clone(), tab.name.clone(), tab.id, tab.shell.clone());
         if t.editor_document().is_some() {
             t.split_into = Some(old);
+            if shell.is_none() && self.hercode_connected() {
+                shell = Some("__hc_new__".to_owned());
+            }
         }
         // 先建新的再关旧的：关掉最后一个标签时辅助进程跟着退出（见 `close_terminal_tab_now`），
         // 只有这一个标签时不必为了重开换一个辅助进程。
@@ -563,6 +615,51 @@ impl App {
         let git_editor = self.config.terminal_git_editor == Some(true);
         let outputs_dir = self.terminal_outputs_dir();
         let open_host = self.open_folder_host();
+        // Bottom/side dock terminals & run configs ALWAYS use ephemeral local `winc-pty`;
+        // start it lazily here so `hc` stays completely isolated from drawer terminals.
+        let herdr_up = self.hercode_connected();
+        let needs_local = !self.terminal.run_queue.is_empty()
+            || (spawn.is_some()
+                && self.terminal.want.iter().enumerate().any(|(i, _)| {
+                    let group = self
+                        .terminal
+                        .want_groups
+                        .get(i)
+                        .copied()
+                        .unwrap_or(self.terminal.group_at);
+                    let into_group = self
+                        .terminal
+                        .want_into
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .and_then(|id| self.terminal.group_of(id));
+                    let target_group = into_group.unwrap_or(group);
+                    let is_editor = self
+                        .terminal
+                        .want_editor
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .is_some()
+                        || self.terminal.editor_at(target_group).is_some()
+                        || self
+                            .terminal
+                            .want_shells
+                            .get(i)
+                            .and_then(Option::as_deref)
+                            .is_some_and(|s| s.starts_with("__hc_"));
+                    !is_editor || !herdr_up
+                }));
+        if needs_local
+            && !self
+                .terminal
+                .client
+                .as_ref()
+                .is_some_and(TerminalClient::has_local)
+        {
+            self.ensure_local_terminal_client();
+        }
         let t = &mut self.terminal;
         // 先拿出来：建标签时要改各栏，最后放回去。
         let Some(owned) = t.client.take() else {
@@ -622,6 +719,20 @@ impl App {
                 };
                 let shell = chosen.as_deref().or(shell.as_deref());
                 let group = columns.get(i).copied().unwrap_or(t.group_at);
+                let into = intos
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .and_then(|id| t.group_of(id).map(|at| (at, id)));
+                let target_group = into.map_or(group, |(at, _)| at);
+                let is_editor_tab = editors.get(i).copied().flatten().is_some()
+                    || t.editor_at(target_group).is_some()
+                    || chosen.as_deref().is_some_and(|s| s.starts_with("__hc_"));
+                let backend = if is_editor_tab && client.as_herdr().is_some() {
+                    TabBackend::Herdr
+                } else {
+                    TabBackend::Local
+                };
                 let (size, slack) = geometry
                     .get(group)
                     .copied()
@@ -633,15 +744,22 @@ impl App {
                     .flatten()
                     .map_or(size, |(_, size)| size);
                 let (launch_program, launch_args, launch_login, launch_cwd) = if let Some(attach) =
-                    chosen
-                        .as_deref()
-                        .filter(|s| {
-                            s.starts_with(crate::app::hercode::HC_ATTACH_PREFIX)
-                                || *s == "__hc_new__"
-                                || s.starts_with("__hc_tpl__:")
-                        })
+                    chosen.as_deref().filter(|s| {
+                        s.starts_with(crate::app::hercode::HC_ATTACH_PREFIX)
+                            || *s == "__hc_new__"
+                            || *s == crate::app::hercode::HC_PA_SPEC
+                            || s.starts_with("__hc_tpl__:")
+                    })
                 {
-                    (Some(attach.as_bytes().to_vec()), Vec::new(), false, dir.clone())
+                    (
+                        Some(attach.as_bytes().to_vec()),
+                        Vec::new(),
+                        false,
+                        dir.clone(),
+                    )
+                } else if backend == TabBackend::Herdr && into.is_some() && chosen.is_none() {
+                    // Splitting a main-workspace `hc` tab always opens a fresh `hc` shell pane.
+                    (Some(b"__hc_new__".to_vec()), Vec::new(), false, dir.clone())
                 } else {
                     let launch = launch(shell, dir.clone(), cfg!(windows), integrated);
                     (launch.program, launch.args, launch.login, launch.cwd)
@@ -655,20 +773,23 @@ impl App {
                 });
                 let mut env = environment(prompt, &python, git_editor);
                 apply_agent(&mut env);
-                client.send(&ToHelper::Spawn {
-                    tab: id,
-                    program: launch_program,
-                    args: launch_args,
-                    login: launch_login,
-                    cwd: launch_cwd,
-                    env,
-                    scrollback,
-                    size,
-                    integration: integration.clone(),
-                    banner: Vec::new(),
-                    replay,
-                    record,
-                });
+                client.send_to(
+                    backend,
+                    &ToHelper::Spawn {
+                        tab: id,
+                        program: launch_program,
+                        args: launch_args,
+                        login: launch_login,
+                        cwd: launch_cwd,
+                        env,
+                        scrollback,
+                        size,
+                        integration: integration.clone(),
+                        banner: Vec::new(),
+                        replay,
+                        record,
+                    },
+                );
                 let mut typed = false;
                 if t.tab_count() == target
                     && let Some(bytes) = t.pending_input.take()
@@ -684,7 +805,9 @@ impl App {
                 tab.slack = slack;
                 tab.name = names.get(i).cloned().unwrap_or_default();
                 tab.shell = chosen.filter(|s| {
-                    *s != "__hc_new__" && !s.starts_with("__hc_tpl__:")
+                    *s != "__hc_new__"
+                        && *s != crate::app::hercode::HC_PA_SPEC
+                        && !s.starts_with("__hc_tpl__:")
                 });
                 tab.typed = typed;
                 tab.output = output;
@@ -694,11 +817,6 @@ impl App {
                 // 远端的终端不会因目录为空而换成本机的 shell。
                 tab.cwd = dir;
                 // 拆分出的终端加进原来的标签，排在前台终端的后面并成为前台。
-                let into = intos
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .and_then(|id| t.group_of(id).map(|at| (at, id)));
                 match into {
                     Some((at, into)) => {
                         let (tabs, active) = if at == t.group_at {
@@ -752,20 +870,23 @@ impl App {
                 }
                 t.next_id = t.next_id.wrapping_add(1);
                 let id = t.next_id;
-                client.send(&ToHelper::Spawn {
-                    tab: id,
-                    program: start.launch.program,
-                    args: start.launch.args,
-                    login: start.launch.login,
-                    cwd: start.launch.cwd,
-                    env: start.env,
-                    scrollback,
-                    size,
-                    integration: None,
-                    banner: start.banner,
-                    replay: Vec::new(),
-                    record: None,
-                });
+                client.send_to(
+                    TabBackend::Local,
+                    &ToHelper::Spawn {
+                        tab: id,
+                        program: start.launch.program,
+                        args: start.launch.args,
+                        login: start.launch.login,
+                        cwd: start.launch.cwd,
+                        env: start.env,
+                        scrollback,
+                        size,
+                        integration: None,
+                        banner: start.banner,
+                        replay: Vec::new(),
+                        record: None,
+                    },
+                );
                 let mut tab = TermTab::new(id, size);
                 tab.slack = slack;
                 tab.name = start.label;
@@ -805,6 +926,21 @@ impl App {
         t.request(id, range, Request::View);
     }
 
+    /// Mark tabs belonging to a single disconnected backend as `Disconnected` without tearing
+    /// down the surviving backend.
+    fn disconnect_terminal_tabs(&mut self, ids: &[u16]) {
+        for &id in ids {
+            self.terminal.requests.retain(|&(_, tab, _)| tab != id);
+            if let Some(at) = self.terminal.group_of(id) {
+                self.with_terminal_group(at, |app| {
+                    if let Some(tab) = app.terminal.by_id(id) {
+                        tab.ended = Some(TabEnd::Disconnected);
+                    }
+                });
+            }
+        }
+    }
+
     /// 读线程叫醒了事件循环：把收到的消息取完。
     ///
     /// 只有消息改变了界面上的内容时才重绘：后台标签和收起的面板持续发送标题、进程、命令块时不重绘
@@ -813,20 +949,47 @@ impl App {
         let before = self.terminal.visible_state();
         let mut shown = false;
         loop {
-            let Some(client) = &self.terminal.client else {
-                self.request_redraw();
-                return;
+            let poll = {
+                let Some(client) = &mut self.terminal.client else {
+                    self.request_redraw();
+                    return;
+                };
+                client.poll()
             };
-            match client.poll() {
-                Poll::Message(message) => {
+            match poll {
+                TerminalPoll::Message(message) => {
                     shown |= self.terminal.message_is_shown(&message);
                     self.terminal_message(message);
                 }
-                Poll::Empty => break,
-                Poll::Closed => {
-                    self.terminal_helper_gone();
-                    shown = true;
-                    break;
+                TerminalPoll::Empty => break,
+                TerminalPoll::LocalClosed { affected } => {
+                    if self.hercode_connected() {
+                        if !affected.is_empty() {
+                            self.disconnect_terminal_tabs(&affected);
+                            shown = true;
+                        }
+                    } else {
+                        self.terminal_helper_gone();
+                        shown = true;
+                        break;
+                    }
+                }
+                TerminalPoll::HerdrClosed { affected } => {
+                    let has_local = self
+                        .terminal
+                        .client
+                        .as_ref()
+                        .is_some_and(TerminalClient::has_local);
+                    if has_local {
+                        if !affected.is_empty() {
+                            self.disconnect_terminal_tabs(&affected);
+                        }
+                        shown = true;
+                    } else {
+                        self.terminal_helper_gone();
+                        shown = true;
+                        break;
+                    }
                 }
             }
         }
@@ -854,7 +1017,12 @@ impl App {
                     t.ready = true;
                     self.relayout();
                 } else {
-                    t.client = None;
+                    if let Some(client) = &mut t.client {
+                        client.drop_local();
+                        if client.is_empty() {
+                            t.client = None;
+                        }
+                    }
                     t.error = Some(winc_i18n::t!("terminal-helper-version-mismatch").into());
                 }
             }
@@ -1057,13 +1225,22 @@ impl App {
                     }
                 };
                 // 只是这个终端起不来（shell 不存在等）：说一声，其他标签和新开的终端不受影响。
+                let editor = t.editor_document();
                 if let Some((index, gone)) = t.remove_terminal(id) {
                     self.forget_terminal_tab(id);
                     let t = &mut self.terminal;
                     if gone && (t.active > index || t.active >= t.tabs.len()) {
                         t.active = t.active.saturating_sub(1);
                     }
+                    if gone && let Some(document) = editor {
+                        if let Some(group) = t.groups.get_mut(t.group_at) {
+                            group.editor = None;
+                            group.shown = false;
+                        }
+                        self.detach_terminal_editor_document(document);
+                    }
                     self.tidy_terminal_groups();
+                    self.drop_idle_local_client();
                     if self.terminal.tab_count() == 0 {
                         self.set_focus(Focus::Editor);
                     }

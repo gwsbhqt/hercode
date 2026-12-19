@@ -12,7 +12,7 @@ impl App {
     pub(crate) fn attach_idle_helper(&mut self) {
         self.terminal.client = Client::start(std::path::Path::new("/usr/bin/true"), || {})
             .ok()
-            .map(TerminalClient::Local);
+            .map(TerminalClient::from_local);
         self.terminal.ready = true;
     }
 
@@ -31,7 +31,9 @@ impl App {
         let body = format!("#!/bin/sh\nexec cat > '{}'\n", log.display());
         winc_backend::testing::write_script(&script, &body);
         let client = Client::start(&script, || {});
-        self.terminal.client = Some(TerminalClient::Local(client.expect("启动记录消息的脚本")));
+        self.terminal.client = Some(TerminalClient::from_local(
+            client.expect("启动记录消息的脚本"),
+        ));
         self.terminal.ready = true;
         let t = &mut self.terminal;
         t.next_id = t.tabs.iter().map(|tab| tab.id).fold(t.next_id, u16::max);

@@ -126,6 +126,7 @@ pub(super) fn command_label(command: MenuCommand) -> &'static str {
         | MenuCommand::RunSelect(_)
         | MenuCommand::NewTerminalShell(_)
         | MenuCommand::NewEditorTerminalShell(_)
+        | MenuCommand::LaunchHercodeTemplate(_)
         | MenuCommand::OpenRecentFile(_)
         | MenuCommand::PickSearchHistory(_)
         | MenuCommand::DefaultShell(Some(_))
@@ -276,6 +277,7 @@ pub(super) fn command_label(command: MenuCommand) -> &'static str {
         MenuCommand::ClearSearchHistory => t!("workspace-find-history-clear"),
         MenuCommand::EmptySearchHistory => t!("workspace-find-history-empty"),
         MenuCommand::NewEditorTerminal => t!("cmd-new-terminal"),
+        MenuCommand::LaunchPrimeAgent => "启动 prime-agent (pa)",
         MenuCommand::NewSshTerminal => t!("cmd-new-ssh-terminal"),
         MenuCommand::SplitTerminal => t!("cmd-split-terminal"),
         MenuCommand::MoveTerminalRight => t!("menu-terminal-move-right"),

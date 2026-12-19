@@ -50,7 +50,8 @@ use cpui_render::{Color, Rect};
 use winc_config::{OptionAsMeta, TerminalGroup, TerminalSession};
 use winc_i18n::t;
 use hercode_core::TerminalClient;
-use winc_pty::client::{Client, Poll};
+use hercode_core::bridge::TabBackend;
+use winc_pty::client::Client;
 use winc_pty::input::{self, Key as TermKey, Mods};
 use winc_pty::protocol::{Event, FromHelper, MAGIC, Modes, Size, Theme, ToHelper, VERSION};
 
@@ -689,8 +690,15 @@ impl App {
         t.want_editor.clear();
         t.want_active = None;
         t.active = 0;
-        t.client = None;
-        t.ready = false;
+        if let Some(client) = &mut t.client {
+            client.drop_local();
+            if client.is_empty() {
+                t.client = None;
+                t.ready = false;
+            }
+        } else {
+            t.ready = false;
+        }
         t.crashed = false;
         for id in ids {
             self.forget_terminal_tab(id);
@@ -734,11 +742,59 @@ impl App {
         t.client.is_some() && t.tabs.get(t.active).is_some()
     }
 
+    /// Whether terminal `id` is backed by persistent `herdr-core` (`hc`).
+    pub(in crate::app) fn is_herdr_tab(&self, id: u16) -> bool {
+        self.terminal
+            .client
+            .as_ref()
+            .is_some_and(|c| c.route_of(id) == Some(TabBackend::Herdr))
+    }
+
+    /// Drop the ephemeral local `winc-pty` handle once no local tabs or pending local spawns
+    /// remain (`winc-pty` exits itself after its last tab closes). Never drops an active `hc`
+    /// connection when `tab_count() == 0`.
+    pub(in crate::app) fn drop_idle_local_client(&mut self) {
+        let t = &mut self.terminal;
+        let has_pending_local = !t.run_queue.is_empty()
+            || t.want.iter().enumerate().any(|(i, _)| {
+                let group = t.want_groups.get(i).copied().unwrap_or(t.group_at);
+                let into_group = t
+                    .want_into
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .and_then(|id| t.group_of(id));
+                let target_group = into_group.unwrap_or(group);
+                let is_editor = t.want_editor.get(i).copied().flatten().is_some()
+                    || t.editor_at(target_group).is_some()
+                    || t.want_shells
+                        .get(i)
+                        .and_then(Option::as_deref)
+                        .is_some_and(|s| s.starts_with("__hc_"));
+                !is_editor
+            });
+        if let Some(client) = &mut t.client {
+            if !client.has_local_tabs() && !has_pending_local {
+                client.drop_local();
+            }
+            if client.is_empty()
+                && t.tab_count() == 0
+                && t.want.is_empty()
+                && t.run_queue.is_empty()
+            {
+                t.client = None;
+                t.ready = false;
+                t.crashed = false;
+            }
+        }
+    }
+
     /// 终端中是否有程序在运行、关闭前需要确认；设置中关闭了确认（`terminal.confirmClose`）时为假。
+    /// `herdr-core` (`hc`) 管理的持久会话采用智能关闭/后台分离，不弹出阻断确认框。
     pub(crate) fn terminal_busy(&self) -> bool {
-        !self.hercode_connected()
-            && self.config.terminal_confirm_close != Some(false)
-            && (self.terminal.all_tabs().flat_map(TermTab::panes)).any(|t| t.busy().is_some())
+        self.config.terminal_confirm_close != Some(false)
+            && (self.terminal.all_tabs().flat_map(TermTab::panes))
+                .any(|t| !self.is_herdr_tab(t.id) && t.busy().is_some())
     }
 
     /// 退出、关闭窗口、换目录或关闭目录（`request`）前，终端中仍有程序在运行时先确认
@@ -750,10 +806,11 @@ impl App {
         if self.closing.confirming.is_some() {
             return true;
         }
-        if self.hercode_connected() || self.config.terminal_confirm_close == Some(false) {
+        if self.config.terminal_confirm_close == Some(false) {
             return false;
         }
         let busy: Vec<&str> = (self.terminal.all_tabs().flat_map(TermTab::panes))
+            .filter(|tab| !self.is_herdr_tab(tab.id))
             .filter(|tab| match &request {
                 CloseRequest::Tabs(ids) => self
                     .terminal
@@ -935,7 +992,7 @@ impl App {
     /// 整个标签）。
     fn confirm_terminal_close(&mut self, id: u16, busy: Option<String>, whole: bool) {
         let busy = busy.filter(|_| {
-            !self.hercode_connected() && self.config.terminal_confirm_close != Some(false)
+            !self.is_herdr_tab(id) && self.config.terminal_confirm_close != Some(false)
         });
         if let Some(busy) = busy
             && self.window.handle.is_some()
@@ -956,21 +1013,21 @@ impl App {
             return;
         };
         self.with_terminal_group(at, |app| match app.terminal.index_of(id) {
-            Some(index) if whole => app.close_terminal_tab_now(index),
-            Some(_) => app.close_terminal_now(id),
+            Some(index) if whole => app.close_terminal_tab_now_user(index),
+            Some(_) => app.close_terminal_inner(id, true),
             None => {}
         });
         self.tidy_terminal_groups();
     }
 
-    /// 关掉第 `index` 个标签里的各个终端。
-    fn close_terminal_tab_now(&mut self, index: usize) {
+    /// 关掉第 `index` 个标签里的各个终端（用户主动关闭，对 `hc` 空闲纯 shell 触发智能清理）。
+    fn close_terminal_tab_now_user(&mut self, index: usize) {
         let Some(tab) = self.terminal.tabs.get(index) else {
             return;
         };
         let ids: Vec<u16> = tab.panes().map(|pane| pane.id).collect();
         for id in ids {
-            self.close_terminal_now(id);
+            self.close_terminal_inner(id, true);
         }
     }
 
@@ -978,6 +1035,10 @@ impl App {
     ///
     /// 最后一个也关了时收起面板，焦点回编辑区。
     pub(in crate::app) fn close_terminal_now(&mut self, id: u16) {
+        self.close_terminal_inner(id, false);
+    }
+
+    fn close_terminal_inner(&mut self, id: u16, smart_close: bool) {
         let Some(index) = self.terminal.index_of(id) else {
             return;
         };
@@ -986,7 +1047,23 @@ impl App {
             self.animate_terminal_close(index);
         }
         let t = &mut self.terminal;
-        let saved = t.by_id(id).is_some_and(|tab| tab.output.is_some());
+        let (saved, running_block) = t
+            .by_id(id)
+            .map(|tab| {
+                (
+                    tab.output.is_some(),
+                    tab.blocks.last().is_some_and(|b| b.running()),
+                )
+            })
+            .unwrap_or((false, false));
+        let smart_hc_addr = if smart_close && !running_block {
+            t.client
+                .as_ref()
+                .and_then(|c| c.as_herdr())
+                .and_then(|h| h.address_of(id))
+        } else {
+            None
+        };
         let Some((index, gone)) = t.remove_terminal(id) else {
             return;
         };
@@ -999,16 +1076,13 @@ impl App {
                 });
             }
             client.send(&ToHelper::Close { tab: id });
+            if let (Some(addr), Some(h)) = (smart_hc_addr, client.as_herdr()) {
+                h.smart_close_agent(addr);
+            }
         }
-        // 最后一个关掉了（也没有等着建的）：辅助进程自己会退出，连接马上放掉（关掉它的
-        // stdin）。之后新建的标签由下一个辅助进程建，不发给正在退出的这一个（发了也收不到，
-        // 还会被当成辅助进程中止）。
         let last = t.tab_count() == 0 && t.want.is_empty() && t.run_queue.is_empty();
-        if last {
-            t.client = None;
-            t.ready = false;
-            t.crashed = false;
-        }
+        // 仅在本地 `winc-pty` 再无活动/待建本地标签时放掉本地连接，保持 `hc` 连接不掉线。
+        self.drop_idle_local_client();
         self.forget_terminal_tab(id);
         let t = &mut self.terminal;
         if gone && (t.active > index || t.active >= t.tabs.len()) {

@@ -407,25 +407,45 @@ impl App {
     }
 
     /// 关闭编辑器标签前结束该标签持有的终端；文件关闭流程负责去掉文档本身。
+    /// 对 `hc` 持久会话执行智能关闭：空闲纯 shell 销毁清理，运行中或 Agent/父会话仅分离保活。
     pub(in crate::app) fn close_editor_terminal_session(&mut self, document: DocumentId) {
         let Some(at) = self.editor_terminal_group(document) else {
             return;
         };
         self.terminal.cancel_group_wants(at);
         let ids = self.with_terminal_group(at, |app| {
-            let all: Vec<(u16, bool)> = (app.terminal.tabs.iter().flat_map(TermTab::panes))
-                .map(|tab| (tab.id, tab.output.is_some()))
-                .collect();
+            let all: Vec<(u16, bool, Option<String>)> =
+                (app.terminal.tabs.iter().flat_map(TermTab::panes))
+                    .map(|tab| {
+                        let running_block = tab.blocks.last().is_some_and(|b| b.running());
+                        let smart_addr = if running_block {
+                            None
+                        } else {
+                            app.terminal
+                                .client
+                                .as_ref()
+                                .and_then(|c| c.as_herdr())
+                                .and_then(|h| h.address_of(tab.id))
+                        };
+                        (tab.id, tab.output.is_some(), smart_addr)
+                    })
+                    .collect();
             if let Some(client) = &app.terminal.client {
-                for &(tab, saved) in &all {
+                for (tab, saved, smart_addr) in &all {
                     // 用户关掉的终端以后不再恢复，保存的输出一并删掉。
-                    if saved {
-                        client.send(&ToHelper::Record { tab, save: false });
+                    if *saved {
+                        client.send(&ToHelper::Record {
+                            tab: *tab,
+                            save: false,
+                        });
                     }
-                    client.send(&ToHelper::Close { tab });
+                    client.send(&ToHelper::Close { tab: *tab });
+                    if let (Some(addr), Some(h)) = (smart_addr.as_ref(), client.as_herdr()) {
+                        h.smart_close_agent(addr.clone());
+                    }
                 }
             }
-            let ids: Vec<u16> = all.into_iter().map(|(id, _)| id).collect();
+            let ids: Vec<u16> = all.into_iter().map(|(id, _, _)| id).collect();
             app.terminal.tabs.clear();
             ids
         });
@@ -435,14 +455,7 @@ impl App {
             self.forget_terminal_tab(id);
         }
         self.tidy_terminal_groups();
-        if self.terminal.tab_count() == 0
-            && self.terminal.want.is_empty()
-            && !self.hercode_connected()
-        {
-            self.terminal.client = None;
-            self.terminal.ready = false;
-            self.terminal.crashed = false;
-        }
+        self.drop_idle_local_client();
     }
 
     /// 关闭指定编辑器终端标签前确认其中正在运行的程序，不影响其他终端。
@@ -450,10 +463,7 @@ impl App {
         &mut self,
         documents: &[DocumentId],
     ) -> bool {
-        if self.window.handle.is_none()
-            || self.hercode_connected()
-            || self.config.terminal_confirm_close == Some(false)
-        {
+        if self.window.handle.is_none() || self.config.terminal_confirm_close == Some(false) {
             return false;
         }
         let busy = self.terminal.groups.iter().enumerate().any(|(at, group)| {
@@ -463,7 +473,7 @@ impl App {
                     .group_tabs(at)
                     .iter()
                     .flat_map(TermTab::panes)
-                    .any(|tab| tab.busy().is_some())
+                    .any(|tab| !self.is_herdr_tab(tab.id) && tab.busy().is_some())
         });
         busy && self.confirm_terminal_quit(CloseRequest::Tabs(documents.to_vec()))
     }

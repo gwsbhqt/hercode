@@ -170,6 +170,14 @@ impl App {
                     tooltip: None,
                 }
             }
+            MenuCommand::LaunchHercodeTemplate(i) => {
+                let title = self.hercode_templates().into_iter().nth(i).unwrap_or_default();
+                MenuLabel {
+                    title,
+                    subtitle: Some("Agent 模板".to_owned()),
+                    tooltip: None,
+                }
+            }
             MenuCommand::NewTerminalShell(i) | MenuCommand::NewEditorTerminalShell(i) => {
                 let shells = match command {
                     MenuCommand::NewTerminalShell(_) => self.terminal_menu_shells(),

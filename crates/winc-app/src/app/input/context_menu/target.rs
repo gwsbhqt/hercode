@@ -169,6 +169,8 @@ pub enum MenuTarget {
     NewTab,
     /// 右键点击标签栏「+」按钮：新建文件、打开文件/目录、最近打开的文件等。
     NewTabContext,
+    /// 右键点击左侧「会话」标题栏「+」按钮：新建终端、启动 prime-agent、Agent 模板。
+    HercodeNew,
     /// 搜索历史下拉列表：`true` 为全局搜索面板，`false` 为编辑区查找条。
     SearchHistory(bool),
     /// LaTeX 预览右上角的错误数弹出的错误列表。

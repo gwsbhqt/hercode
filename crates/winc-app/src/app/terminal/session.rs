@@ -35,10 +35,11 @@ impl App {
                 column.push(SavedShell {
                     cwd: bytes_path(&tab.cwd),
                     name: tab.name.clone(),
-                    shell: tab
-                .shell
-                .clone()
-                .filter(|s| *s != "__hc_new__" && !s.starts_with("__hc_tpl__:")),
+                    shell: tab.shell.clone().filter(|s| {
+                        *s != "__hc_new__"
+                            && *s != crate::app::hercode::HC_PA_SPEC
+                            && !s.starts_with("__hc_tpl__:")
+                    }),
                     output: tab.output.clone().unwrap_or_default(),
                 });
             }

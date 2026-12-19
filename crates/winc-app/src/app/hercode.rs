@@ -22,6 +22,8 @@ pub(crate) const AGENT_INDENT: f32 = 14.0;
 /// Sentinel prefix passed via `new_editor_terminal(Some(...))` so `hercode-core::HcBridge`
 /// attaches straight to an existing persistent `hc` terminal instead of spawning a new one.
 pub(crate) const HC_ATTACH_PREFIX: &str = "__hc_attach__:";
+/// Sentinel passed via `new_editor_terminal(Some(...))` to spawn `prime-agent` directly in `hc`.
+pub(crate) const HC_PA_SPEC: &str = "__hc_pa__";
 
 /// Sidebar filter tabs (stored atomically to keep zero diff on upstream `App`/`Workspace`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +87,7 @@ impl App {
             .clone()
     }
 
-    fn refresh_hercode_templates(&self) {
+    pub(in crate::app) fn refresh_hercode_templates(&self) {
         let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) else {
             return;
         };
@@ -97,8 +99,8 @@ impl App {
 
     /// Re-attach saved live `hc` terminal for the open project, or spawn a fresh one.
     pub(in crate::app) fn hercode_restore_or_spawn(&mut self) {
-        if self.terminal.client.is_none() && self.terminal_enabled() {
-            self.start_terminal();
+        if !self.hercode_connected() && self.terminal_enabled() {
+            self.ensure_hercode_connected();
         }
         let repo = self.hercode_repo_name();
         let saved = repo.as_deref().and_then(|name| {
@@ -241,8 +243,8 @@ impl App {
 
     /// Ensure the `herdr-core` client is connected and its agent/template snapshots are loaded.
     pub(in crate::app) fn ensure_hercode_connected(&mut self) {
-        if self.terminal.client.is_none() && self.terminal_enabled() {
-            self.start_terminal();
+        if !self.hercode_connected() && self.terminal_enabled() {
+            self.connect_hercode();
         }
         if let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) {
             h.refresh_agents();
@@ -545,13 +547,32 @@ impl App {
         self.flash(format!("已发送 {loc} → {target}"));
     }
 
+    /// Open a brand-new persistent `hc` terminal in a main-workspace editor tab.
+    pub(in crate::app) fn new_hercode_terminal(&mut self) {
+        self.ensure_hercode_connected();
+        self.new_editor_terminal(Some("__hc_new__".to_owned()));
+    }
+
+    /// Launch `prime-agent` (`pa`) directly in a live main-workspace editor tab.
+    pub(in crate::app) fn hercode_launch_prime_agent(&mut self) {
+        self.ensure_hercode_connected();
+        self.new_editor_terminal(Some(HC_PA_SPEC.to_owned()));
+    }
+
     /// Launch an Agent template directly in a new editor terminal tab so the user sees it live.
-    /// Only links `parent` when the active target is itself an Agent (never under a plain shell).
+    /// Reuses an existing live named agent (even if spawned externally) instead of failing with a
+    /// duplicate-name error. Only links `parent` when the active target is itself an Agent.
     pub(in crate::app) fn hercode_launch_template(&mut self, tpl: &str) {
         self.ensure_hercode_connected();
-        if let Some(existing) = self
-            .hercode_agents()
-            .into_iter()
+        let fresh_agents = self
+            .terminal
+            .client
+            .as_ref()
+            .and_then(|c| c.as_herdr())
+            .and_then(|h| h.hc().list_terminals().ok())
+            .unwrap_or_else(|| self.hercode_agents());
+        if let Some(existing) = fresh_agents
+            .iter()
             .find(|a| a.name == tpl && a.status != AgentStatus::Finished)
         {
             self.set_hercode_target(Some(existing.address.clone()));
@@ -559,7 +580,7 @@ impl App {
             return;
         }
         let parent = self.hercode_target().filter(|addr| {
-            self.hercode_agents()
+            fresh_agents
                 .iter()
                 .any(|a| a.address == *addr && !a.is_plain_shell())
         });
@@ -573,7 +594,7 @@ impl App {
     /// Handle clicks inside the Agents sidebar body.
     pub(in crate::app) fn click_agents_view(&mut self, x: f32, y: f32) -> bool {
         if self.hercode_new_button().contains(x, y) {
-            self.new_editor_terminal(Some("__hc_new__".to_owned()));
+            self.new_hercode_terminal();
             return true;
         }
         if !self.hercode_connected() {

@@ -116,6 +116,11 @@ impl App {
         } else if self.tabs.new_tab.contains(x, y) {
             MenuTarget::NewTabContext
         } else if self.panels.sidebar.visible
+            && self.panels.sidebar.view == SidebarView::Agents
+            && self.hercode_new_button().contains(x, y)
+        {
+            MenuTarget::HercodeNew
+        } else if self.panels.sidebar.visible
             && self.panels.sidebar.view == SidebarView::Files
             && (self.layout.tree.contains(x, y) || self.in_tree_overflow(x, y))
             && self.editor.workspace.is_some()
@@ -205,6 +210,13 @@ impl App {
         // 提交菜单里的操作都在日志所在的仓库里做：先换到这个仓库，菜单按它的分支列出。
         if matches!(target, MenuTarget::LogCommit(_) | MenuTarget::LogCommits(_)) {
             self.follow_log_root();
+        }
+        if matches!(
+            target,
+            MenuTarget::HercodeNew | MenuTarget::NewTab | MenuTarget::NewTabContext
+        ) && self.terminal_enabled()
+        {
+            self.refresh_hercode_templates();
         }
         if let MenuTarget::Terminal(id, _) | MenuTarget::TerminalTab(id) = &target
             && self.activate_terminal_menu_target(*id).is_none()
@@ -1003,6 +1015,21 @@ impl App {
                     entries
                 }
             }
+            MenuTarget::HercodeNew => {
+                let mut entries = vec![
+                    MenuEntry::Item(MenuCommand::NewEditorTerminal, true),
+                    MenuEntry::Item(MenuCommand::LaunchPrimeAgent, true),
+                ];
+                let templates = self.hercode_templates();
+                if !templates.is_empty() {
+                    entries.push(MenuEntry::Separator);
+                    entries.extend(
+                        (0..templates.len())
+                            .map(|i| MenuEntry::Item(MenuCommand::LaunchHercodeTemplate(i), true)),
+                    );
+                }
+                entries
+            }
             MenuTarget::NewTabContext => {
                 let mut entries = vec![
                     MenuEntry::Item(MenuCommand::NewUntitled, true),
@@ -1012,6 +1039,14 @@ impl App {
                 if self.terminal_enabled() {
                     entries.push(MenuEntry::Separator);
                     entries.push(MenuEntry::Item(MenuCommand::NewEditorTerminal, true));
+                    entries.push(MenuEntry::Item(MenuCommand::LaunchPrimeAgent, true));
+                    let templates = self.hercode_templates();
+                    if !templates.is_empty() {
+                        entries.push(MenuEntry::Separator);
+                        entries.extend((0..templates.len()).map(|i| {
+                            MenuEntry::Item(MenuCommand::LaunchHercodeTemplate(i), true)
+                        }));
+                    }
                 }
                 let recent = self
                     .state
@@ -1033,8 +1068,18 @@ impl App {
             MenuTarget::NewTab => {
                 let mut entries = vec![
                     MenuEntry::Item(MenuCommand::NewEditorTerminal, true),
-                    MenuEntry::Item(MenuCommand::NewUntitled, true),
+                    MenuEntry::Item(MenuCommand::LaunchPrimeAgent, true),
                 ];
+                let templates = self.hercode_templates();
+                if !templates.is_empty() {
+                    entries.push(MenuEntry::Separator);
+                    entries.extend(
+                        (0..templates.len())
+                            .map(|i| MenuEntry::Item(MenuCommand::LaunchHercodeTemplate(i), true)),
+                    );
+                }
+                entries.push(MenuEntry::Separator);
+                entries.push(MenuEntry::Item(MenuCommand::NewUntitled, true));
                 // 能选的 shell 不止一个时在下面列出，选一个用它新建终端。
                 let shells = self.terminal_shell_list().len();
                 if shells > 1 {

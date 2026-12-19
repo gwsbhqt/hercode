@@ -747,11 +747,33 @@ impl App {
                 MenuCommand::ClearSearchHistory => self.clear_search_history(),
                 _ => {}
             },
+            MenuTarget::HercodeNew => match command {
+                MenuCommand::NewEditorTerminal => self.new_hercode_terminal(),
+                MenuCommand::LaunchPrimeAgent => self.hercode_launch_prime_agent(),
+                MenuCommand::LaunchHercodeTemplate(i) => {
+                    if let Some(tpl) = self.hercode_templates().into_iter().nth(i) {
+                        self.hercode_launch_template(&tpl);
+                    }
+                }
+                _ => {}
+            },
             MenuTarget::NewTabContext => match command {
                 MenuCommand::NewUntitled => self.new_file(),
                 MenuCommand::OpenFile => self.pick(crate::app::Pick::Open),
                 MenuCommand::OpenFolder => self.choose_folder_to_open(),
-                MenuCommand::NewEditorTerminal => self.new_editor_terminal(None),
+                MenuCommand::NewEditorTerminal => {
+                    if self.hercode_connected() {
+                        self.new_hercode_terminal();
+                    } else {
+                        self.new_editor_terminal(None);
+                    }
+                }
+                MenuCommand::LaunchPrimeAgent => self.hercode_launch_prime_agent(),
+                MenuCommand::LaunchHercodeTemplate(i) => {
+                    if let Some(tpl) = self.hercode_templates().into_iter().nth(i) {
+                        self.hercode_launch_template(&tpl);
+                    }
+                }
                 MenuCommand::OpenRecentFile(i) => {
                     if let Some(path) = self.state.recent_files.get(i).cloned() {
                         self.open_path(&path);
@@ -761,7 +783,19 @@ impl App {
             },
             MenuTarget::NewTab => match command {
                 MenuCommand::NewUntitled => self.new_file(),
-                MenuCommand::NewEditorTerminal => self.new_editor_terminal(None),
+                MenuCommand::NewEditorTerminal => {
+                    if self.hercode_connected() {
+                        self.new_hercode_terminal();
+                    } else {
+                        self.new_editor_terminal(None);
+                    }
+                }
+                MenuCommand::LaunchPrimeAgent => self.hercode_launch_prime_agent(),
+                MenuCommand::LaunchHercodeTemplate(i) => {
+                    if let Some(tpl) = self.hercode_templates().into_iter().nth(i) {
+                        self.hercode_launch_template(&tpl);
+                    }
+                }
                 MenuCommand::NewEditorTerminalShell(i) => {
                     let shell = self.terminal_shell_list().into_iter().nth(i);
                     if let Some(shell) = shell {

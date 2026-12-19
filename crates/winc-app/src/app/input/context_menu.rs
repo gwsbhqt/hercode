@@ -804,6 +804,10 @@ pub enum MenuCommand {
     EmptySearchHistory,
     /// 标签栏「+」菜单的「新建终端」：在当前窗格新建终端，使用默认 shell。
     NewEditorTerminal,
+    /// 在主工作区编辑器标签中直接启动 `prime-agent` (`pa`)。
+    LaunchPrimeAgent,
+    /// 按 `hc templates` 列表下标在主工作区编辑器标签中启动或复用 Agent 模板。
+    LaunchHercodeTemplate(usize),
     /// 标签栏「+」菜单中的一个 shell（`App::terminal_shell_list` 中的序号）：用它在当前窗格
     /// 新建终端。
     NewEditorTerminalShell(usize),

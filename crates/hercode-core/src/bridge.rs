@@ -8,6 +8,7 @@
 //! underlying `hc` terminals stay alive with `keep: true` and `die_with_parent: false`.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
@@ -253,6 +254,26 @@ impl HcBridge {
             });
     }
 
+    /// Query fresh `hc` state off the UI thread and kill+remove `address` iff it is an idle
+    /// plain shell with no live children; otherwise leave it running detached in the background.
+    pub fn smart_close_agent(&self, address: String) {
+        let hc = self.hc.clone();
+        let wake = Arc::clone(&self.wake);
+        let _ = thread::Builder::new()
+            .name("hercode-hc-smart-close".into())
+            .spawn(move || {
+                let Ok(list) = hc.list_terminals() else {
+                    return;
+                };
+                if should_kill_on_close(&address, &list) {
+                    hc.kill_terminal(&address);
+                    let _ = hc.remove_terminal(&address);
+                    let _ = hc.list_terminals();
+                    wake();
+                }
+            });
+    }
+
     /// Send a structured text message to `address` via `terminal.send` (arrives as `<hc from=...>`).
     pub fn send_to_agent(&self, address: String, text: String) {
         let hc = self.hc.clone();
@@ -376,6 +397,41 @@ impl HcBridge {
     }
 }
 
+/// Return `true` iff `address` is an idle plain shell with no live child sessions and should
+/// be killed & removed when its workspace tab is closed.
+///
+/// Named agents, template roles, non-shell foreground commands (`pa`/`claude`/`codex`/tasks),
+/// `Working`/`Attention` sessions, and parents with live children all return `false` so they
+/// remain alive detached in the background.
+pub fn should_kill_on_close(address: &str, agents: &[AgentInfo]) -> bool {
+    let Some(agent) = agents.iter().find(|a| a.address == address) else {
+        return false;
+    };
+    if !agent.is_plain_shell()
+        || agent.template.is_some()
+        || agent.status != crate::client::AgentStatus::Idle
+    {
+        return false;
+    }
+    let has_live_child = agents.iter().any(|child| {
+        child.parent.as_deref() == Some(address)
+            && child.status != crate::client::AgentStatus::Finished
+    });
+    !has_live_child
+}
+
+fn command_argv(cmd: &str) -> Vec<String> {
+    let trimmed = cmd.trim();
+    let path_prefix =
+        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH\"";
+    let script = if trimmed.contains([';', '&', '|', '\n']) {
+        format!("{path_prefix}; {trimmed}")
+    } else {
+        format!("{path_prefix}; exec {trimmed}")
+    };
+    vec!["/bin/sh".to_owned(), "-lc".to_owned(), script]
+}
+
 fn push_msg(inbox: &Mutex<VecDeque<FromHelper>>, wake: &(dyn Fn() + Send + Sync), msg: FromHelper) {
     inbox
         .lock()
@@ -426,13 +482,23 @@ fn spawn_open(
                     ) {
                         Ok(addr) => addr,
                         Err(err) => {
-                            cmds.push(Cmd::OpenFailed {
-                                tab,
-                                address: None,
-                                program: "herdr-core".to_owned(),
-                                error: err,
-                            });
-                            return;
+                            if let Some(expected_name) = name.as_deref()
+                                && let Ok(list) = hc.list_terminals()
+                                && let Some(live) = list.into_iter().find(|a| {
+                                    a.name == expected_name
+                                        && a.status != crate::client::AgentStatus::Finished
+                                })
+                            {
+                                live.address
+                            } else {
+                                cmds.push(Cmd::OpenFailed {
+                                    tab,
+                                    address: None,
+                                    program: "herdr-core".to_owned(),
+                                    error: err,
+                                });
+                                return;
+                            }
                         }
                     }
                 }
@@ -788,7 +854,7 @@ fn worker_loop(
                             );
                             continue;
                         }
-                        let argv = Some(vec!["/bin/sh".to_owned(), "-lc".to_owned(), cmd]);
+                        let argv = Some(command_argv(&cmd));
                         spawn_open(
                             hc.clone(),
                             Arc::clone(&cmds),
@@ -798,6 +864,22 @@ fn worker_loop(
                             argv,
                             Some(tpl.to_owned()),
                             parent,
+                            size,
+                            scrollback,
+                        );
+                        continue;
+                    }
+                    if prog_str == Some("__hc_pa__") {
+                        let argv = Some(command_argv("prime-agent"));
+                        spawn_open(
+                            hc.clone(),
+                            Arc::clone(&cmds),
+                            tab,
+                            None,
+                            Some(cwd_str),
+                            argv,
+                            None,
+                            None,
                             size,
                             scrollback,
                         );
@@ -984,32 +1066,389 @@ fn worker_loop(
     }
 }
 
-/// Unified terminal client handle used by `winc-app`: either `herdr-core` (`hc`) or local
-/// `winc-pty` helper fallback.
-pub enum TerminalClient {
-    Local(Client),
-    Herdr(HcBridge),
+/// Backend owning a terminal tab inside [`TerminalClient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabBackend {
+    Local,
+    Herdr,
+}
+
+/// Outcome of polling [`TerminalClient`].
+#[derive(Debug)]
+pub enum TerminalPoll {
+    Message(FromHelper),
+    Empty,
+    /// Local `winc-pty` exited; `affected` lists any tab ids still routed to it.
+    LocalClosed { affected: Vec<u16> },
+    /// Persistent `herdr-core` (`hc`) connection closed; `affected` lists its tab ids.
+    HerdrClosed { affected: Vec<u16> },
+}
+
+fn to_helper_tab(message: &ToHelper) -> Option<u16> {
+    match message {
+        ToHelper::Spawn { tab, .. }
+        | ToHelper::Input { tab, .. }
+        | ToHelper::Resize { tab, .. }
+        | ToHelper::Credit { tab }
+        | ToHelper::History { tab, .. }
+        | ToHelper::Output { tab, .. }
+        | ToHelper::Clear { tab }
+        | ToHelper::Record { tab, .. }
+        | ToHelper::Close { tab }
+        | ToHelper::Stop { tab } => Some(*tab),
+        ToHelper::Theme(_) => None,
+    }
+}
+
+/// Unified terminal client handle used by `winc-app`: can run an ephemeral local `winc-pty`
+/// [`Client`] (bottom/side dock terminals) alongside a persistent `herdr-core` (`hc`) [`HcBridge`]
+/// (main-workspace editor terminals), routing per-tab messages to the owning backend.
+pub struct TerminalClient {
+    local: Option<Client>,
+    herdr: Option<HcBridge>,
+    routes: Mutex<HashMap<u16, TabBackend>>,
+    poll_herdr_first: AtomicBool,
 }
 
 impl TerminalClient {
-    pub fn send(&self, message: &ToHelper) {
-        match self {
-            Self::Local(c) => c.send(message),
-            Self::Herdr(h) => h.send(message),
+    pub fn from_local(client: Client) -> Self {
+        Self {
+            local: Some(client),
+            herdr: None,
+            routes: Mutex::new(HashMap::new()),
+            poll_herdr_first: AtomicBool::new(true),
         }
     }
 
-    pub fn poll(&self) -> Poll {
-        match self {
-            Self::Local(c) => c.poll(),
-            Self::Herdr(h) => h.poll(),
+    pub fn from_herdr(bridge: HcBridge) -> Self {
+        Self {
+            local: None,
+            herdr: Some(bridge),
+            routes: Mutex::new(HashMap::new()),
+            poll_herdr_first: AtomicBool::new(true),
         }
+    }
+
+    pub fn set_local(&mut self, client: Option<Client>) {
+        if client.is_none() {
+            self.drop_local();
+        } else {
+            self.local = client;
+        }
+    }
+
+    pub fn set_herdr(&mut self, bridge: Option<HcBridge>) {
+        if bridge.is_none() {
+            self.herdr = None;
+            self.routes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|_, b| *b != TabBackend::Herdr);
+        } else {
+            self.herdr = bridge;
+        }
+    }
+
+    /// Drop the local `winc-pty` handle and clear its routes while preserving `herdr`.
+    pub fn drop_local(&mut self) {
+        self.local = None;
+        self.routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, b| *b != TabBackend::Local);
+    }
+
+    pub fn has_local(&self) -> bool {
+        self.local.is_some()
     }
 
     pub fn as_herdr(&self) -> Option<&HcBridge> {
-        match self {
-            Self::Herdr(h) => Some(h),
-            Self::Local(_) => None,
+        self.herdr.as_ref()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.local.is_none() && self.herdr.is_none()
+    }
+
+    pub fn route_of(&self, tab: u16) -> Option<TabBackend> {
+        self.routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tab)
+            .copied()
+    }
+
+    pub fn has_local_tabs(&self) -> bool {
+        self.routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|&b| b == TabBackend::Local)
+    }
+
+    pub fn has_herdr_tabs(&self) -> bool {
+        self.routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|&b| b == TabBackend::Herdr)
+    }
+
+    /// Send a message explicitly targeted to `backend`, recording tab ownership on `Spawn`.
+    pub fn send_to(&self, backend: TabBackend, message: &ToHelper) {
+        match message {
+            ToHelper::Spawn { tab, .. } => {
+                self.routes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(*tab, backend);
+            }
+            ToHelper::Close { tab } => {
+                self.routes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(tab);
+            }
+            _ => {}
         }
+        match backend {
+            TabBackend::Local => {
+                if let Some(c) = &self.local {
+                    c.send(message);
+                }
+            }
+            TabBackend::Herdr => {
+                if let Some(h) = &self.herdr {
+                    h.send(message);
+                }
+            }
+        }
+    }
+
+    pub fn send(&self, message: &ToHelper) {
+        if matches!(message, ToHelper::Theme(_)) {
+            if let Some(c) = &self.local {
+                c.send(message);
+            }
+            if let Some(h) = &self.herdr {
+                h.send(message);
+            }
+            return;
+        }
+        let Some(tab) = to_helper_tab(message) else {
+            return;
+        };
+        let backend = if matches!(message, ToHelper::Close { .. }) {
+            self.routes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&tab)
+        } else {
+            self.route_of(tab)
+        };
+        let resolved = backend.unwrap_or_else(|| {
+            if let ToHelper::Spawn { program, .. } = message {
+                let is_hc_spec = program
+                    .as_deref()
+                    .and_then(|p| std::str::from_utf8(p).ok())
+                    .is_some_and(|s| s.starts_with("__hc_"));
+                let chosen = if is_hc_spec && self.herdr.is_some() {
+                    TabBackend::Herdr
+                } else if self.local.is_some() {
+                    TabBackend::Local
+                } else {
+                    TabBackend::Herdr
+                };
+                self.routes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(tab, chosen);
+                return chosen;
+            }
+            if self.local.is_some() {
+                TabBackend::Local
+            } else {
+                TabBackend::Herdr
+            }
+        });
+        match resolved {
+            TabBackend::Local => {
+                if let Some(c) = &self.local {
+                    c.send(message);
+                }
+            }
+            TabBackend::Herdr => {
+                if let Some(h) = &self.herdr {
+                    h.send(message);
+                }
+            }
+        }
+    }
+
+    fn poll_local(&mut self) -> Option<TerminalPoll> {
+        let local = self.local.as_ref()?;
+        match local.poll() {
+            Poll::Message(msg) => {
+                if let FromHelper::Failed { tab, .. } = &msg {
+                    self.routes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(tab);
+                }
+                Some(TerminalPoll::Message(msg))
+            }
+            Poll::Empty => None,
+            Poll::Closed => {
+                self.local = None;
+                let mut affected = Vec::new();
+                self.routes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|&tab, backend| {
+                        if *backend == TabBackend::Local {
+                            affected.push(tab);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                Some(TerminalPoll::LocalClosed { affected })
+            }
+        }
+    }
+
+    fn poll_herdr(&mut self) -> Option<TerminalPoll> {
+        let herdr = self.herdr.as_ref()?;
+        match herdr.poll() {
+            Poll::Message(msg) => {
+                if let FromHelper::Failed { tab, .. } = &msg {
+                    self.routes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(tab);
+                }
+                Some(TerminalPoll::Message(msg))
+            }
+            Poll::Empty => None,
+            Poll::Closed => {
+                self.herdr = None;
+                let mut affected = Vec::new();
+                self.routes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|&tab, backend| {
+                        if *backend == TabBackend::Herdr {
+                            affected.push(tab);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                Some(TerminalPoll::HerdrClosed { affected })
+            }
+        }
+    }
+
+    /// Fairly drain messages from both `herdr` and `local` backends.
+    pub fn poll(&mut self) -> TerminalPoll {
+        let herdr_first = self.poll_herdr_first.fetch_xor(true, Ordering::Relaxed);
+        if herdr_first {
+            if let Some(ev) = self.poll_herdr() {
+                return ev;
+            }
+            if let Some(ev) = self.poll_local() {
+                return ev;
+            }
+        } else {
+            if let Some(ev) = self.poll_local() {
+                return ev;
+            }
+            if let Some(ev) = self.poll_herdr() {
+                return ev;
+            }
+        }
+        TerminalPoll::Empty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::AgentStatus;
+
+    fn agent(address: &str, agent: &str, status: AgentStatus) -> AgentInfo {
+        AgentInfo {
+            address: address.to_owned(),
+            name: String::new(),
+            parent: None,
+            agent: agent.to_owned(),
+            cwd: "/tmp/demo".to_owned(),
+            title: String::new(),
+            where_label: String::new(),
+            turn: 0,
+            status,
+            status_kind: None,
+            status_msg: String::new(),
+            status_app: String::new(),
+            status_task: String::new(),
+            status_progress: None,
+            labels: Vec::new(),
+            template: None,
+            exit_code: None,
+            keep: true,
+        }
+    }
+
+    #[test]
+    fn smart_close_kills_only_idle_plain_shell_without_live_children() {
+        let idle_shell = agent("t1", "fish", AgentStatus::Idle);
+        assert!(should_kill_on_close("t1", std::slice::from_ref(&idle_shell)));
+
+        // Foreground command running in plain shell -> detach only.
+        let busy_cmd = agent("t2", "cargo", AgentStatus::Idle);
+        assert!(!should_kill_on_close("t2", &[busy_cmd]));
+
+        // Plain shell in Working or Attention status -> detach only.
+        let working = agent("t3", "fish", AgentStatus::Working);
+        let attention = agent("t4", "zsh", AgentStatus::Attention);
+        assert!(!should_kill_on_close("t3", &[working]));
+        assert!(!should_kill_on_close("t4", &[attention]));
+
+        // Agent (`prime-agent` / `claude` / `codex`) -> detach only.
+        for bin in ["prime-agent", "pa", "claude", "codex"] {
+            let a = agent("t5", bin, AgentStatus::Idle);
+            assert!(!should_kill_on_close("t5", &[a]), "must keep {bin}");
+        }
+
+        // Named role or template -> detach only.
+        let mut named = agent("t6", "fish", AgentStatus::Idle);
+        named.name = "reviewer".to_owned();
+        assert!(!should_kill_on_close("t6", &[named]));
+
+        let mut templated = agent("t7", "fish", AgentStatus::Idle);
+        templated.template = Some("debugger".to_owned());
+        assert!(!should_kill_on_close("t7", &[templated]));
+
+        // Plain shell with a live child -> detach only.
+        let mut live_child = agent("t8", "prime-agent", AgentStatus::Idle);
+        live_child.parent = Some("t1".to_owned());
+        assert!(!should_kill_on_close("t1", &[idle_shell.clone(), live_child]));
+
+        // Plain shell whose only child is Finished -> safe to kill.
+        let mut dead_child = agent("t9", "prime-agent", AgentStatus::Finished);
+        dead_child.parent = Some("t1".to_owned());
+        assert!(should_kill_on_close("t1", &[idle_shell, dead_child]));
+    }
+
+    #[test]
+    fn command_argv_prepends_local_paths() {
+        let argv = command_argv("prime-agent");
+        assert_eq!(argv[0], "/bin/sh");
+        assert_eq!(argv[1], "-lc");
+        assert!(argv[2].contains("$HOME/.local/bin"));
+        assert!(argv[2].ends_with("exec prime-agent"));
+
+        let compound = command_argv("FOO=1 && bar");
+        assert!(!compound[2].contains("exec "));
     }
 }
