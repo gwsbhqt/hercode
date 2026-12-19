@@ -39,6 +39,7 @@ enum Cmd {
         tab: u16,
         address: String,
         channel: u32,
+        repo: Option<String>,
         size: Size,
         scrollback: u32,
     },
@@ -167,6 +168,15 @@ impl HcBridge {
             .map(|(tab, _)| *tab)
     }
 
+    pub fn active_addresses(&self) -> Vec<String> {
+        self.tab_addrs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// Attach an existing `hc` terminal (`address`) to tab id `tab` asynchronously.
     pub fn attach_existing(&self, tab: u16, address: String, size: Size, scrollback: u32) {
         self.cmds.push(Cmd::AttachExisting {
@@ -231,6 +241,128 @@ impl HcBridge {
                 wake();
             });
     }
+
+    /// Send a structured text message to `address` via `terminal.send` (arrives as `<hc from=...>`).
+    pub fn send_to_agent(&self, address: String, text: String) {
+        let hc = self.hc.clone();
+        let wake = Arc::clone(&self.wake);
+        let _ = thread::Builder::new()
+            .name("hercode-hc-send".into())
+            .spawn(move || {
+                let _ = hc.send_text(&address, &text, false);
+                wake();
+            });
+    }
+
+    /// Spawn a persistent child terminal under `parent` in `cwd`, tagged with `hercode.repo`.
+    pub fn spawn_child_agent(
+        &self,
+        parent: Option<String>,
+        name: Option<String>,
+        cwd: Option<String>,
+        argv: Option<Vec<String>>,
+    ) {
+        let hc = self.hc.clone();
+        let wake = Arc::clone(&self.wake);
+        let _ = thread::Builder::new()
+            .name("hercode-hc-spawn-child".into())
+            .spawn(move || {
+                let labels: Vec<(String, String)> = cwd
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).file_name())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|repo| vec![("hercode.repo".to_owned(), repo.to_owned())])
+                    .unwrap_or_default();
+                let _ = hc.run_terminal_with_options(
+                    cwd.as_deref(),
+                    argv,
+                    100,
+                    30,
+                    name.as_deref(),
+                    parent.as_deref(),
+                    &labels,
+                );
+                let _ = hc.list_terminals();
+                wake();
+            });
+    }
+
+    /// Persist `repo -> [address, ...]` into `hc`'s versioned document store (`hercode.state`).
+    pub fn save_repo_tabs(&self, repo: String, addresses: Vec<String>) {
+        let hc = self.hc.clone();
+        let _ = thread::Builder::new()
+            .name("hercode-hc-doc-save".into())
+            .spawn(move || {
+                let (version, mut map) = match hc.doc_get("hercode.state") {
+                    Ok(Some((v, winc_config::Json::Object(obj)))) => (v, obj),
+                    Ok(Some((v, _))) => (v, std::collections::BTreeMap::new()),
+                    Ok(None) => (0, std::collections::BTreeMap::new()),
+                    Err(_) => return,
+                };
+                let arr = winc_config::Json::Array(
+                    addresses
+                        .into_iter()
+                        .map(winc_config::Json::String)
+                        .collect(),
+                );
+                map.insert(repo, arr);
+                let _ = hc.doc_set("hercode.state", version, winc_config::Json::Object(map));
+            });
+    }
+
+    /// Load live saved `hc` terminal addresses for `repo` from `hercode.state`.
+    pub fn load_repo_tabs(&self, repo: &str) -> Vec<String> {
+        let Ok(Some((_, winc_config::Json::Object(map)))) = self.hc.doc_get("hercode.state") else {
+            return Vec::new();
+        };
+        let (_, agents) = self.hc.agents_snapshot();
+        let live: std::collections::HashSet<&str> = agents
+            .iter()
+            .filter(|a| a.status != crate::client::AgentStatus::Finished)
+            .map(|a| a.address.as_str())
+            .collect();
+        map.get(repo)
+            .and_then(winc_config::Json::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(winc_config::Json::as_str)
+                    .filter(|addr| live.contains(addr))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Fetch available template names from `hc templates`.
+    pub fn templates(&self) -> Vec<String> {
+        self.hc.list_templates().unwrap_or_default()
+    }
+
+    /// Attempt to start/reconnect to `herdr-core` with exponential backoff (250ms → 5s).
+    pub fn start_with_backoff(
+        wake: impl Fn() + Send + Sync + 'static,
+        max_attempts: u32,
+    ) -> Result<Self, String> {
+        let mut delay = std::time::Duration::from_millis(250);
+        let mut last_err = String::new();
+        let wake = Arc::new(wake);
+        for attempt in 0..max_attempts.max(1) {
+            let w = Arc::clone(&wake);
+            match Self::start(move || w()) {
+                Ok(bridge) => return Ok(bridge),
+                Err(err) => {
+                    last_err = err;
+                    if attempt + 1 < max_attempts {
+                        thread::sleep(delay);
+                        delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
 }
 
 fn push_msg(inbox: &Mutex<VecDeque<FromHelper>>, wake: &(dyn Fn() + Send + Sync), msg: FromHelper) {
@@ -254,6 +386,12 @@ fn spawn_open(
     let _ = thread::Builder::new()
         .name(format!("hercode-hc-open-{tab}"))
         .spawn(move || {
+            let repo = cwd
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let address = match existing_address {
                 Some(addr) => addr,
                 None => {
@@ -294,6 +432,7 @@ fn spawn_open(
                     tab,
                     address,
                     channel,
+                    repo,
                     size,
                     scrollback,
                 }),
@@ -350,6 +489,7 @@ fn worker_loop(
                 tab,
                 address,
                 channel,
+                repo,
                 size,
                 scrollback,
             } => {
@@ -375,6 +515,31 @@ fn worker_loop(
                         unacked_bytes: 0,
                     },
                 );
+                if let Some(repo) = repo {
+                    let addrs: Vec<String> = tabs.values().map(|s| s.address.clone()).collect();
+                    let save_hc = hc.clone();
+                    let _ = thread::Builder::new()
+                        .name("hercode-hc-doc-save".into())
+                        .spawn(move || {
+                            let (version, mut map) = match save_hc.doc_get("hercode.state") {
+                                Ok(Some((v, winc_config::Json::Object(obj)))) => (v, obj),
+                                Ok(Some((v, _))) => (v, std::collections::BTreeMap::new()),
+                                Ok(None) => (0, std::collections::BTreeMap::new()),
+                                Err(_) => return,
+                            };
+                            map.insert(
+                                repo,
+                                winc_config::Json::Array(
+                                    addrs.into_iter().map(winc_config::Json::String).collect(),
+                                ),
+                            );
+                            let _ = save_hc.doc_set(
+                                "hercode.state",
+                                version,
+                                winc_config::Json::Object(map),
+                            );
+                        });
+                }
                 push_msg(&inbox, &*wake, FromHelper::Process { tab, name: address });
             }
             Cmd::OpenFailed {
@@ -464,9 +629,8 @@ fn worker_loop(
                     size,
                     ..
                 } => {
-                    if let Some(addr) = program
-                        .as_deref()
-                        .and_then(|p| std::str::from_utf8(p).ok())
+                    let prog_str = program.as_deref().and_then(|p| std::str::from_utf8(p).ok());
+                    if let Some(addr) = prog_str
                         .and_then(|s| s.strip_prefix("__hc_attach__:"))
                         .filter(|s| !s.is_empty())
                     {
@@ -482,19 +646,49 @@ fn worker_loop(
                         );
                         continue;
                     }
+                    let force_new = prog_str == Some("__hc_new__");
                     let cwd_str = String::from_utf8_lossy(&cwd).into_owned();
-                    let argv = program.map(|prog| {
-                        let mut v = vec![String::from_utf8_lossy(&prog).into_owned()];
-                        for a in args {
-                            v.push(String::from_utf8_lossy(&a).into_owned());
-                        }
-                        v
-                    });
+                    let argv = if force_new {
+                        None
+                    } else {
+                        program.map(|prog| {
+                            let mut v = vec![String::from_utf8_lossy(&prog).into_owned()];
+                            for a in args {
+                                v.push(String::from_utf8_lossy(&a).into_owned());
+                            }
+                            v
+                        })
+                    };
+                    let mut existing: Option<String> = None;
+                    if !force_new
+                        && let Some(repo) = std::path::Path::new(&cwd_str)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                        && let Ok(Some((_, winc_config::Json::Object(map)))) =
+                            hc.doc_get("hercode.state")
+                        && let Some(items) = map.get(repo).and_then(winc_config::Json::as_array)
+                    {
+                        let (_, agents) = hc.agents_snapshot();
+                        let attached: std::collections::HashSet<&str> =
+                            tabs.values().map(|s| s.address.as_str()).collect();
+                        existing = items
+                            .iter()
+                            .filter_map(winc_config::Json::as_str)
+                            .find(|addr| {
+                                !attached.contains(addr)
+                                    && agents.iter().any(|a| {
+                                        a.address == *addr
+                                            && a.status != crate::client::AgentStatus::Finished
+                                    })
+                            })
+                            .map(str::to_owned);
+                    }
                     spawn_open(
                         hc.clone(),
                         Arc::clone(&cmds),
                         tab,
-                        None,
+                        existing,
                         Some(cwd_str),
                         argv,
                         size,
