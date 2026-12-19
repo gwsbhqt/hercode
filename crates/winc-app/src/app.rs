@@ -9,7 +9,7 @@ pub(crate) mod diff;
 pub(crate) mod editor;
 mod fields;
 pub(crate) mod git;
-mod hercode;
+pub(crate) mod hercode;
 pub(crate) mod hits;
 mod hover;
 mod input;

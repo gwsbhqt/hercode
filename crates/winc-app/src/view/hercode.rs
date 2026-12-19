@@ -1,9 +1,10 @@
-//! HerCode Agents sidebar panel — calm slate + signal-lamp status list backed by `herdr-core`.
+//! HerCode Agents sidebar panel — calm slate + signal-lamp tree backed by `herdr-core`.
 
 use cpui_render::{Color, Font, Rect, Stroke};
 use hercode_core::AgentStatus;
 
 use super::*;
+use crate::app::hercode::AgentFilter;
 
 const AMBER_ATTENTION: Color = Color::hex(0xD9822B);
 const SAGE_WORKING: Color = Color::hex(0x5B9A74);
@@ -55,16 +56,19 @@ pub(in crate::view) fn draw_agents_tab_icon(
 pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
     let p = &*app.palette;
     let clip = app.panel_rect();
-    let agents = app.hercode_agents();
+    let rows = app.hercode_agent_rows();
+    let total = app.hercode_agents().len();
     let connected = app.hercode_connected();
+    let active_filter = app.hercode_filter();
+    let mouse = app.mouse();
 
-    // Header row: title + count + `+` button to open a new persistent `hc` terminal.
+    // Header row: title + count + `↻` refresh + `+` new persistent `hc` terminal.
     let header_title = if connected {
-        format!("Agents ({})", agents.len())
+        format!("Agents ({total})")
     } else {
         "Agents · 离线".to_owned()
     };
-    let header_rect = Rect::new(clip.x + 12.0, clip.y, (clip.w - 46.0).max(0.0), 32.0);
+    let header_rect = Rect::new(clip.x + 12.0, clip.y, (clip.w - 68.0).max(0.0), 30.0);
     label(
         frame,
         app,
@@ -75,20 +79,50 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         clip,
     );
 
+    let refresh = app.hercode_refresh_button();
+    if refresh.contains(mouse.0, mouse.1) {
+        frame.rect_clipped(refresh, RADIUS_ROW, p.hover, clip);
+    }
+    icons::refresh(frame, center(refresh), p.text_muted, clip);
+
     let add = app.hercode_new_button();
-    let mouse = app.mouse();
     if add.contains(mouse.0, mouse.1) {
         frame.rect_clipped(add, RADIUS_ROW, p.hover, clip);
     }
     icons::plus(frame, center(add), 10.0, p.text_muted, clip);
 
-    if agents.is_empty() {
-        let msg = if connected {
+    // Filter pill bar (`全部` / `待办` / `运行` / `当前`).
+    for (i, filter) in AgentFilter::ALL.into_iter().enumerate() {
+        let pill = app.hercode_filter_rect(i);
+        let on = filter == active_filter;
+        let hovered = pill.contains(mouse.0, mouse.1);
+        if on {
+            frame.rect_clipped(pill, 4.0, p.selected, clip);
+        } else if hovered {
+            frame.rect_clipped(pill, 4.0, p.hover, clip);
+        }
+        let text = filter.label();
+        let tw = frame.measure(Font::ui(app.fonts.ui_small), text);
+        let tx = (pill.x + (pill.w - tw) / 2.0).round();
+        let tc = if on {
+            p.text
+        } else if filter == AgentFilter::Attention && app.hercode_attention_count() > 0 {
+            AMBER_ATTENTION
+        } else {
+            p.text_dim
+        };
+        label(frame, app, app.fonts.ui_small, (tx, pill), text, tc, clip);
+    }
+
+    if rows.is_empty() {
+        let msg = if !connected {
+            "未检测到 herdr-core (hc)"
+        } else if total == 0 {
             "暂无会话，点 + 新建终端"
         } else {
-            "未检测到 herdr-core (hc)"
+            "当前筛选无会话"
         };
-        let empty_rect = Rect::new(clip.x + 12.0, clip.y + 44.0, (clip.w - 24.0).max(0.0), 24.0);
+        let empty_rect = Rect::new(clip.x + 12.0, clip.y + 68.0, (clip.w - 24.0).max(0.0), 24.0);
         label(
             frame,
             app,
@@ -101,19 +135,31 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         return;
     }
 
-    for (i, agent) in agents.iter().enumerate() {
+    for (i, item) in rows.iter().enumerate() {
         let row = app.hercode_agent_row(i);
         if row.y > clip.bottom() {
             break;
         }
+        let agent = &item.info;
         let hovered = row.contains(mouse.0, mouse.1);
         if hovered {
             frame.rect_clipped(row, RADIUS_ROW, p.hover, clip);
         }
 
+        let indent = item.depth as f32 * crate::app::hercode::AGENT_INDENT;
+        if item.depth > 0 {
+            let lx = row.x + indent - 4.0;
+            let mid_y = row.y + row.h * 0.36;
+            let connector = [
+                Stroke::Line(lx, row.y, lx, mid_y),
+                Stroke::Line(lx, mid_y, lx + 6.0, mid_y),
+            ];
+            frame.stroke(&connector, 1.0, p.text_dim.alpha(0.45), clip);
+        }
+
         // Left status beacon.
         let dot_color = status_color(agent.status);
-        let dot_x = row.x + 10.0;
+        let dot_x = row.x + indent + 10.0;
         let dot_y = row.y + row.h * 0.36;
         let r = 3.5;
         frame.rect_clipped(
@@ -123,32 +169,52 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             clip,
         );
 
-        // Address chip on the right (`t1`, `t2`, ...).
-        let addr_w = frame.measure(Font::ui(app.fonts.ui_small), &agent.address) + 10.0;
-        let addr_rect = Rect::new(row.right() - addr_w - 6.0, row.y + 7.0, addr_w, 16.0);
-        frame.rect_clipped(addr_rect, 4.0, p.hover, clip);
-        let addr_x = addr_rect.x + 5.0;
-        label(
-            frame,
-            app,
-            app.fonts.ui_small,
-            (addr_x, addr_rect),
-            &agent.address,
-            p.text_dim,
-            clip,
-        );
+        let right_reserved = if hovered {
+            let kill = app.hercode_row_kill_button(row);
+            if kill.contains(mouse.0, mouse.1) {
+                frame.rect_clipped(kill, 4.0, CLAY_FINISHED.alpha(0.35), clip);
+            }
+            icons::close(frame, center(kill), 8.0, p.text_muted, clip);
+            let mut used = 26.0;
+            if matches!(agent.status, AgentStatus::Working | AgentStatus::Attention) {
+                let stop = app.hercode_row_stop_button(row);
+                if stop.contains(mouse.0, mouse.1) {
+                    frame.rect_clipped(stop, 4.0, AMBER_ATTENTION.alpha(0.3), clip);
+                }
+                let sq = Rect::new(stop.x + 5.5, stop.y + 5.5, 7.0, 7.0);
+                frame.rect_clipped(sq, 1.5, AMBER_ATTENTION, clip);
+                used = 46.0;
+            }
+            used
+        } else {
+            // Address chip (`t1`, `t2`, ...) when idle/not hovered.
+            let addr_w = frame.measure(Font::ui(app.fonts.ui_small), &agent.address) + 10.0;
+            let addr_rect = Rect::new(row.right() - addr_w - 6.0, row.y + 6.0, addr_w, 16.0);
+            frame.rect_clipped(addr_rect, 4.0, p.hover, clip);
+            label(
+                frame,
+                app,
+                app.fonts.ui_small,
+                (addr_rect.x + 5.0, addr_rect),
+                &agent.address,
+                p.text_dim,
+                clip,
+            );
+            addr_w + 14.0
+        };
 
         // Line 1: title (`claude` / `fish` / name).
-        let title_w = (addr_rect.x - (row.x + 22.0) - 6.0).max(0.0);
+        let text_x = row.x + indent + 22.0;
+        let title_w = (row.right() - text_x - right_reserved).max(0.0);
         let title = ellipsize(frame, agent.display_title(), app.fonts.ui, title_w);
-        let top_rect = Rect::new(row.x + 22.0, row.y + 4.0, title_w, 18.0);
-        label(frame, app, app.fonts.ui, (top_rect.x, top_rect), &title, p.text, clip);
+        let top_rect = Rect::new(text_x, row.y + 4.0, title_w, 18.0);
+        label(frame, app, app.fonts.ui, (text_x, top_rect), &title, p.text, clip);
 
-        // Line 2: status label + short cwd.
-        let sub_text = format!("{} · {}", agent.status.label(), agent.short_cwd());
-        let sub_w = (row.w - 28.0).max(0.0);
+        // Line 2: OSC 7501 status detail + short cwd.
+        let sub_text = format!("{} · {}", agent.status_detail(), agent.short_cwd());
+        let sub_w = (row.right() - text_x - 6.0).max(0.0);
         let sub = ellipsize(frame, &sub_text, app.fonts.ui_small, sub_w);
-        let bot_rect = Rect::new(row.x + 22.0, row.y + 22.0, sub_w, 16.0);
+        let bot_rect = Rect::new(text_x, row.y + 22.0, sub_w, 16.0);
         let sub_color = if agent.status == AgentStatus::Attention {
             AMBER_ATTENTION
         } else {
@@ -158,7 +224,7 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             frame,
             app,
             app.fonts.ui_small,
-            (bot_rect.x, bot_rect),
+            (text_x, bot_rect),
             &sub,
             sub_color,
             clip,
