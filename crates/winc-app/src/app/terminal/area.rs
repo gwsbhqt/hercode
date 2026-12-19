@@ -108,12 +108,14 @@ impl App {
             let Some(tab) = self.terminal.group_tabs(at).first() else {
                 continue;
             };
+            let label = self
+                .hercode_tab_label(tab)
+                .unwrap_or_else(|| tab.label().to_owned());
             let Some(doc) = self.editor.document_mut(document) else {
                 continue;
             };
-            let name = tab.label();
-            if doc.title.as_deref() != Some(name) {
-                doc.title = Some(name.to_owned());
+            if doc.title.as_deref() != Some(label.as_str()) {
+                doc.title = Some(label);
                 changed = true;
             }
         }

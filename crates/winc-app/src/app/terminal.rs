@@ -977,7 +977,7 @@ impl App {
     /// 关掉终端 `id`（可以是拆分出的），挂断它的 shell；标签里没有别的终端时标签也关掉。
     ///
     /// 最后一个也关了时收起面板，焦点回编辑区。
-    fn close_terminal_now(&mut self, id: u16) {
+    pub(in crate::app) fn close_terminal_now(&mut self, id: u16) {
         let Some(index) = self.terminal.index_of(id) else {
             return;
         };

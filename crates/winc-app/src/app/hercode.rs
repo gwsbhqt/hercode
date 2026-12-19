@@ -128,10 +128,27 @@ impl App {
         ) else {
             return;
         };
-        let addrs = h.active_addresses();
-        if !addrs.is_empty() {
-            h.save_repo_tabs(repo, addrs);
-        }
+        let repo_root = self
+            .editor
+            .root()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let agents = self.hercode_agents();
+        let mut addrs: Vec<String> = h
+            .active_addresses()
+            .into_iter()
+            .filter(|addr| {
+                agents.iter().any(|a| {
+                    a.address == *addr
+                        && a.status != AgentStatus::Finished
+                        && (a.label_value("hercode.repo") == Some(repo.as_str())
+                            || (!repo_root.is_empty() && a.cwd.starts_with(&repo_root)))
+                })
+            })
+            .collect();
+        addrs.sort();
+        addrs.dedup();
+        h.save_repo_tabs(repo, addrs);
     }
 
     fn hercode_repo_name(&self) -> Option<String> {
@@ -344,6 +361,64 @@ impl App {
             .as_ref()
             .and_then(|c| c.as_herdr())
             .is_some()
+    }
+
+    /// Format an editor tab title for an `hc`-backed terminal so multiple tabs in the same repo
+    /// stay distinguishable (`t14 · ~/p/hercode`, `t15 · reviewer`, `t1 · ~`).
+    pub(crate) fn hercode_tab_label(&self, tab: &crate::app::terminal::TermTab) -> Option<String> {
+        let h = self.terminal.client.as_ref()?.as_herdr()?;
+        let addr = h.address_of(tab.id)?;
+        let custom_name = self
+            .hercode_agents()
+            .into_iter()
+            .find(|a| a.address == addr)
+            .map(|a| a.name)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = custom_name {
+            return Some(format!("{addr} · {name}"));
+        }
+        let base = tab.label().trim();
+        if base.is_empty() || base == addr {
+            Some(addr)
+        } else {
+            Some(format!("{addr} · {base}"))
+        }
+    }
+
+    /// Whether `address` is currently attached in any open editor terminal tab.
+    pub(crate) fn hercode_is_open(&self, address: &str) -> bool {
+        self.terminal
+            .client
+            .as_ref()
+            .and_then(|c| c.as_herdr())
+            .and_then(|h| h.tab_for_address(address))
+            .is_some()
+    }
+
+    /// Whether `address` is the terminal currently shown in the active editor tab.
+    pub(crate) fn hercode_is_active_tab(&self, address: &str) -> bool {
+        let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) else {
+            return false;
+        };
+        self.terminal
+            .tabs
+            .get(self.terminal.active)
+            .and_then(|t| h.address_of(t.id))
+            .is_some_and(|a| a == address)
+    }
+
+    /// Close the open editor terminal tab attached to `address` (used before killing in `hc`).
+    fn close_hercode_agent_tab(&mut self, address: &str) {
+        let Some(tab_id) = self
+            .terminal
+            .client
+            .as_ref()
+            .and_then(|c| c.as_herdr())
+            .and_then(|h| h.tab_for_address(address))
+        else {
+            return;
+        };
+        self.close_terminal_now(tab_id);
     }
 
     pub(crate) fn hercode_refresh_button(&self) -> Rect {
@@ -562,8 +637,10 @@ impl App {
                 continue;
             }
             if self.hercode_row_kill_button(row).contains(x, y) {
+                let addr = item.info.address.clone();
+                self.close_hercode_agent_tab(&addr);
                 if let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) {
-                    h.kill_and_remove_agent(item.info.address.clone());
+                    h.kill_and_remove_agent(addr);
                 }
                 self.request_redraw();
                 return true;

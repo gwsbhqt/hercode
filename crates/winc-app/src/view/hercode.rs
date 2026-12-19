@@ -116,6 +116,11 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
 
     let list_bottom = app.hercode_list_bottom();
     let target = app.hercode_target();
+    let repo_root = app
+        .editor
+        .root()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     if rows.is_empty() {
         let msg = if !connected {
             "未检测到 herdr-core (hc)"
@@ -134,7 +139,6 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             p.text_dim,
             clip,
         );
-        return;
     }
 
     for (i, item) in rows.iter().enumerate() {
@@ -144,8 +148,10 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         }
         let agent = &item.info;
         let hovered = row.contains(mouse.0, mouse.1);
+        let is_open = app.hercode_is_open(&agent.address);
+        let is_active = app.hercode_is_active_tab(&agent.address);
         let is_target = target.as_deref() == Some(agent.address.as_str());
-        if is_target {
+        if is_target || is_active {
             frame.rect_clipped(row, RADIUS_ROW, p.selected.alpha(0.65), clip);
             let bar = Rect::new(row.x + 1.0, row.y + 8.0, 2.5, (row.h - 16.0).max(0.0));
             let bar_color = if agent.status == AgentStatus::Attention {
@@ -199,31 +205,67 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             }
             used
         } else {
-            // Address chip (`t1`, `t2`, ...) when idle/not hovered.
+            // Address chip (`t1`, `t2`, ...); tinted when attached to an open editor tab.
             let addr_w = frame.measure(Font::ui(app.fonts.ui_small), &agent.address) + 10.0;
             let addr_rect = Rect::new(row.right() - addr_w - 6.0, row.y + 6.0, addr_w, 16.0);
-            frame.rect_clipped(addr_rect, 4.0, p.hover, clip);
+            frame.rect_clipped(
+                addr_rect,
+                4.0,
+                if is_open {
+                    SAGE_WORKING.alpha(0.22)
+                } else {
+                    p.hover
+                },
+                clip,
+            );
             label(
                 frame,
                 app,
                 app.fonts.ui_small,
                 (addr_rect.x + 5.0, addr_rect),
                 &agent.address,
-                p.text_muted,
+                if is_open { p.text } else { p.text_muted },
                 clip,
             );
             addr_w + 14.0
         };
 
-        // Line 1: title (`claude` / `fish` / name).
+        // Line 1: title (`reviewer` / `fish` / task).
         let text_x = row.x + indent + 22.0;
         let title_w = (row.right() - text_x - right_reserved).max(0.0);
         let title = ellipsize(frame, agent.display_title(), app.fonts.ui, title_w);
         let top_rect = Rect::new(text_x, row.y + 4.0, title_w, 18.0);
-        label(frame, app, app.fonts.ui, (text_x, top_rect), &title, p.text, clip);
+        let title_color = if is_open || is_target || is_active {
+            p.text
+        } else {
+            p.text_muted
+        };
+        label(
+            frame,
+            app,
+            app.fonts.ui,
+            (text_x, top_rect),
+            &title,
+            title_color,
+            clip,
+        );
 
-        // Line 2: OSC 7501 status detail + short cwd.
-        let sub_text = format!("{} · {}", agent.status_detail(), agent.short_cwd());
+        // Line 2: compact status + relative dir (no redundant workspace path) + open marker.
+        let loc = if !repo_root.is_empty() && agent.cwd == repo_root {
+            "当前目录".to_owned()
+        } else if !repo_root.is_empty()
+            && let Some(rel) = agent.cwd.strip_prefix(&repo_root)
+            && let Some(sub) = rel.strip_prefix('/')
+        {
+            sub.to_owned()
+        } else {
+            agent.short_cwd()
+        };
+        let sub_text = if is_open {
+            format!("{} · 已打开 · {}", agent.status_detail(), loc)
+        } else {
+            format!("{} · {}", agent.status_detail(), loc)
+        };
         let sub_w = (row.right() - text_x - 6.0).max(0.0);
         let sub = ellipsize(frame, &sub_text, app.fonts.ui_small, sub_w);
         let bot_rect = Rect::new(text_x, row.y + 22.0, sub_w, 16.0);
@@ -242,6 +284,15 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             clip,
         );
     }
+
+    // Hairline divider separating session list from footer controls.
+    let div_y = list_bottom - 2.0;
+    frame.stroke(
+        &[Stroke::Line(clip.x + 8.0, div_y, clip.right() - 8.0, div_y)],
+        1.0,
+        p.border,
+        clip,
+    );
 
     // Optional template chips row (`debugger` / `implementer` / `reviewer`) with clear label.
     let templates = app.hercode_templates();

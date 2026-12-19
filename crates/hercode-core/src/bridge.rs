@@ -21,6 +21,7 @@ use crate::wire::CREDIT_THRESHOLD;
 
 struct TabSession {
     address: String,
+    repo: Option<String>,
     channel: u32,
     term: Terminal,
     credit: bool,
@@ -45,12 +46,22 @@ enum Cmd {
     },
     OpenFailed {
         tab: u16,
+        address: Option<String>,
         program: String,
         error: String,
+    },
+    StaleAttach {
+        tab: u16,
+        address: String,
     },
     Stream {
         tab: u16,
         event: ChannelEvent,
+    },
+    ClosedCheck {
+        tab: u16,
+        address: String,
+        still_live: bool,
     },
     StopWorker,
 }
@@ -415,6 +426,7 @@ fn spawn_open(
                         Err(err) => {
                             cmds.push(Cmd::OpenFailed {
                                 tab,
+                                address: None,
                                 program: "herdr-core".to_owned(),
                                 error: err,
                             });
@@ -436,11 +448,18 @@ fn spawn_open(
                     size,
                     scrollback,
                 }),
-                Err(err) => cmds.push(Cmd::OpenFailed {
-                    tab,
-                    program: format!("hc:{address}"),
-                    error: err,
-                }),
+                Err(err) => {
+                    if err.contains("no terminal") || err.contains("not found") {
+                        cmds.push(Cmd::StaleAttach { tab, address });
+                    } else {
+                        cmds.push(Cmd::OpenFailed {
+                            tab,
+                            address: Some(address),
+                            program: "herdr-core".to_owned(),
+                            error: err,
+                        });
+                    }
+                }
             }
         });
 }
@@ -453,7 +472,35 @@ fn worker_loop(
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut tabs: HashMap<u16, TabSession> = HashMap::new();
+    let mut pending_claims: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut theme: Option<Theme> = None;
+    let save_repo = |hc: &HcClient, repo: String, tabs: &HashMap<u16, TabSession>| {
+        let mut addrs: Vec<String> = tabs
+            .values()
+            .filter(|s| s.repo.as_deref() == Some(repo.as_str()))
+            .map(|s| s.address.clone())
+            .collect();
+        addrs.sort();
+        addrs.dedup();
+        let save_hc = hc.clone();
+        let _ = thread::Builder::new()
+            .name("hercode-hc-doc-save".into())
+            .spawn(move || {
+                let (version, mut map) = match save_hc.doc_get("hercode.state") {
+                    Ok(Some((v, winc_config::Json::Object(obj)))) => (v, obj),
+                    Ok(Some((v, _))) => (v, std::collections::BTreeMap::new()),
+                    Ok(None) => (0, std::collections::BTreeMap::new()),
+                    Err(_) => return,
+                };
+                map.insert(
+                    repo,
+                    winc_config::Json::Array(
+                        addrs.into_iter().map(winc_config::Json::String).collect(),
+                    ),
+                );
+                let _ = save_hc.doc_set("hercode.state", version, winc_config::Json::Object(map));
+            });
+    };
 
     loop {
         match cmds.pop() {
@@ -493,6 +540,7 @@ fn worker_loop(
                 size,
                 scrollback,
             } => {
+                pending_claims.remove(&address);
                 let mut term = Terminal::new(
                     size.cols.max(1) as usize,
                     size.rows.max(1) as usize,
@@ -501,6 +549,20 @@ fn worker_loop(
                 if let Some(t) = theme {
                     term.set_theme(Some(t));
                 }
+                let effective_repo = repo.or_else(|| {
+                    let (_, agents) = hc.agents_snapshot();
+                    agents.into_iter().find(|a| a.address == address).and_then(|a| {
+                        a.label_value("hercode.repo")
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                std::path::Path::new(&a.cwd)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
+                    })
+                });
                 tab_addrs
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -509,36 +571,15 @@ fn worker_loop(
                     tab,
                     TabSession {
                         address: address.clone(),
+                        repo: effective_repo.clone(),
                         channel,
                         term,
                         credit: true,
                         unacked_bytes: 0,
                     },
                 );
-                if let Some(repo) = repo {
-                    let addrs: Vec<String> = tabs.values().map(|s| s.address.clone()).collect();
-                    let save_hc = hc.clone();
-                    let _ = thread::Builder::new()
-                        .name("hercode-hc-doc-save".into())
-                        .spawn(move || {
-                            let (version, mut map) = match save_hc.doc_get("hercode.state") {
-                                Ok(Some((v, winc_config::Json::Object(obj)))) => (v, obj),
-                                Ok(Some((v, _))) => (v, std::collections::BTreeMap::new()),
-                                Ok(None) => (0, std::collections::BTreeMap::new()),
-                                Err(_) => return,
-                            };
-                            map.insert(
-                                repo,
-                                winc_config::Json::Array(
-                                    addrs.into_iter().map(winc_config::Json::String).collect(),
-                                ),
-                            );
-                            let _ = save_hc.doc_set(
-                                "hercode.state",
-                                version,
-                                winc_config::Json::Object(map),
-                            );
-                        });
+                if let Some(repo) = effective_repo {
+                    save_repo(&hc, repo, &tabs);
                 }
                 let list_hc = hc.clone();
                 let list_wake = Arc::clone(&wake);
@@ -550,11 +591,19 @@ fn worker_loop(
                     });
                 push_msg(&inbox, &*wake, FromHelper::Process { tab, name: address });
             }
+            Cmd::StaleAttach { tab, address } => {
+                pending_claims.remove(&address);
+                push_msg(&inbox, &*wake, FromHelper::Exited { tab, code: 0 });
+            }
             Cmd::OpenFailed {
                 tab,
+                address,
                 program,
                 error,
             } => {
+                if let Some(addr) = address {
+                    pending_claims.remove(&addr);
+                }
                 push_msg(
                     &inbox,
                     &*wake,
@@ -623,8 +672,50 @@ fn worker_loop(
                 tab,
                 event: ChannelEvent::Closed,
             } => {
-                if tabs.contains_key(&tab) {
-                    push_msg(&inbox, &*wake, FromHelper::Disconnected { tab });
+                if let Some(session) = tabs.get(&tab) {
+                    let address = session.address.clone();
+                    let chk_hc = hc.clone();
+                    let chk_cmds = Arc::clone(&cmds);
+                    let _ = thread::Builder::new()
+                        .name("hercode-hc-close-check".into())
+                        .spawn(move || {
+                            let still_live = chk_hc
+                                .list_terminals()
+                                .ok()
+                                .is_some_and(|list| {
+                                    list.iter().any(|a| {
+                                        a.address == address
+                                            && a.status != crate::client::AgentStatus::Finished
+                                    })
+                                });
+                            chk_cmds.push(Cmd::ClosedCheck {
+                                tab,
+                                address,
+                                still_live,
+                            });
+                        });
+                }
+            }
+            Cmd::ClosedCheck {
+                tab,
+                address,
+                still_live,
+            } => {
+                if tabs.get(&tab).is_some_and(|s| s.address == address) {
+                    if still_live {
+                        push_msg(&inbox, &*wake, FromHelper::Disconnected { tab });
+                    } else {
+                        if let Some(session) = tabs.remove(&tab) {
+                            tab_addrs
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&tab);
+                            if let Some(repo) = session.repo {
+                                save_repo(&hc, repo, &tabs);
+                            }
+                        }
+                        push_msg(&inbox, &*wake, FromHelper::Exited { tab, code: 0 });
+                    }
                 }
             }
             Cmd::ToHelper(msg) => match msg {
@@ -685,12 +776,16 @@ fn worker_loop(
                             .filter_map(winc_config::Json::as_str)
                             .find(|addr| {
                                 !attached.contains(addr)
+                                    && !pending_claims.contains(*addr)
                                     && agents.iter().any(|a| {
                                         a.address == *addr
                                             && a.status != crate::client::AgentStatus::Finished
                                     })
                             })
                             .map(str::to_owned);
+                        if let Some(ref addr) = existing {
+                            pending_claims.insert(addr.clone());
+                        }
                     }
                     spawn_open(
                         hc.clone(),
@@ -790,6 +885,9 @@ fn worker_loop(
                             .unwrap_or_else(PoisonError::into_inner)
                             .remove(&tab);
                         hc.detach_channel(session.channel);
+                        if let Some(repo) = session.repo {
+                            save_repo(&hc, repo, &tabs);
+                        }
                     }
                 }
                 ToHelper::Stop { tab } => {
