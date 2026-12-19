@@ -51,7 +51,7 @@ impl App {
         let terminals = self.terminal.all_tabs().next().is_some() || !self.terminal.want.is_empty();
         let no_tabs = self.editor.tab_count() == 0;
         if no_tabs && !terminals && !self.frame.bench.silent() {
-            self.new_editor_terminal(None);
+            self.hercode_restore_or_spawn();
         }
     }
 

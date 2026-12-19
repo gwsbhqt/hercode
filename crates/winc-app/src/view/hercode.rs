@@ -114,6 +114,8 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         label(frame, app, app.fonts.ui_small, (tx, pill), text, tc, clip);
     }
 
+    let list_bottom = app.hercode_list_bottom();
+    let target = app.hercode_target();
     if rows.is_empty() {
         let msg = if !connected {
             "未检测到 herdr-core (hc)"
@@ -137,12 +139,15 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
 
     for (i, item) in rows.iter().enumerate() {
         let row = app.hercode_agent_row(i);
-        if row.y > clip.bottom() {
+        if row.bottom() > list_bottom {
             break;
         }
         let agent = &item.info;
         let hovered = row.contains(mouse.0, mouse.1);
-        if hovered {
+        let is_target = target.as_deref() == Some(agent.address.as_str());
+        if is_target {
+            frame.rect_clipped(row, RADIUS_ROW, p.selected.alpha(0.55), clip);
+        } else if hovered {
             frame.rect_clipped(row, RADIUS_ROW, p.hover, clip);
         }
 
@@ -227,6 +232,54 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             (text_x, bot_rect),
             &sub,
             sub_color,
+            clip,
+        );
+    }
+
+    // Optional template chips row (`reviewer` / `implementer` / `debugger`).
+    let templates = app.hercode_templates();
+    for (i, tpl) in templates.iter().enumerate() {
+        let chip = app.hercode_template_chip(i, templates.len());
+        let hovered = chip.contains(mouse.0, mouse.1);
+        frame.rect_clipped(
+            chip,
+            4.0,
+            if hovered { p.selected } else { p.hover },
+            clip,
+        );
+        let tw = frame.measure(Font::ui(app.fonts.ui_small), tpl);
+        let tx = (chip.x + (chip.w - tw) / 2.0).round();
+        label(
+            frame,
+            app,
+            app.fonts.ui_small,
+            (tx, chip),
+            tpl,
+            if hovered { p.text } else { p.text_muted },
+            clip,
+        );
+    }
+
+    // Bottom quick-action strip (`发送选区` | `+ 子 Agent`).
+    let send_btn = app.hercode_send_button();
+    let child_btn = app.hercode_spawn_child_button();
+    for (rect, text) in [(send_btn, "发送选区"), (child_btn, "+ 子 Agent")] {
+        let hovered = rect.contains(mouse.0, mouse.1);
+        frame.rect_clipped(
+            rect,
+            RADIUS_ROW,
+            if hovered { p.selected } else { p.hover },
+            clip,
+        );
+        let tw = frame.measure(Font::ui(app.fonts.ui_small), text);
+        let tx = (rect.x + (rect.w - tw) / 2.0).round();
+        label(
+            frame,
+            app,
+            app.fonts.ui_small,
+            (tx, rect),
+            text,
+            if hovered { p.text } else { p.text_muted },
             clip,
         );
     }

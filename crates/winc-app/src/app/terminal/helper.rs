@@ -632,7 +632,19 @@ impl App {
                     .copied()
                     .flatten()
                     .map_or(size, |(_, size)| size);
-                let launch = launch(shell, dir.clone(), cfg!(windows), integrated);
+                let (launch_program, launch_args, launch_login, launch_cwd) = if let Some(attach) =
+                    chosen
+                        .as_deref()
+                        .filter(|s| {
+                            s.starts_with(crate::app::hercode::HC_ATTACH_PREFIX)
+                                || *s == "__hc_new__"
+                        })
+                {
+                    (Some(attach.as_bytes().to_vec()), Vec::new(), false, dir.clone())
+                } else {
+                    let launch = launch(shell, dir.clone(), cfg!(windows), integrated);
+                    (launch.program, launch.args, launch.login, launch.cwd)
+                };
                 let output = outputs_dir.as_deref().map(|outputs_dir| {
                     let saved = outputs.get(i).filter(|name| !name.is_empty());
                     output::start_output(outputs_dir, saved.map(String::as_str))
@@ -644,10 +656,10 @@ impl App {
                 apply_agent(&mut env);
                 client.send(&ToHelper::Spawn {
                     tab: id,
-                    program: launch.program,
-                    args: launch.args,
-                    login: launch.login,
-                    cwd: launch.cwd,
+                    program: launch_program,
+                    args: launch_args,
+                    login: launch_login,
+                    cwd: launch_cwd,
                     env,
                     scrollback,
                     size,

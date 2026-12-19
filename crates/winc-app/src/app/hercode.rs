@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use cpui_render::Rect;
 use hercode_core::{AgentInfo, AgentStatus};
@@ -15,6 +16,10 @@ pub(crate) const AGENT_ROW_H: f32 = 44.0;
 pub(crate) const AGENT_HEADER_H: f32 = 30.0;
 /// Filter pill strip height under the Agents header.
 pub(crate) const AGENT_FILTER_H: f32 = 26.0;
+/// Bottom quick-action bar height inside the Agents sidebar.
+pub(crate) const AGENT_FOOTER_H: f32 = 38.0;
+/// Optional template chip row height above the quick-action bar.
+pub(crate) const AGENT_TEMPLATE_H: f32 = 26.0;
 /// Horizontal indent per parent → child nesting level.
 pub(crate) const AGENT_INDENT: f32 = 14.0;
 
@@ -56,6 +61,16 @@ impl AgentFilter {
 
 static FILTER: AtomicU8 = AtomicU8::new(AgentFilter::All as u8);
 
+fn cached_templates() -> &'static Mutex<Vec<String>> {
+    static TEMPLATES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    TEMPLATES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn target_address_slot() -> &'static Mutex<Option<String>> {
+    static TARGET: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    TARGET.get_or_init(|| Mutex::new(None))
+}
+
 /// Flattened parent → child display row inside the Agents sidebar.
 pub(crate) struct AgentRow {
     pub(crate) info: AgentInfo,
@@ -67,6 +82,94 @@ impl App {
         AgentFilter::from_u8(FILTER.load(Ordering::Relaxed))
     }
 
+    pub(crate) fn hercode_templates(&self) -> Vec<String> {
+        cached_templates()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn refresh_hercode_templates(&self) {
+        let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) else {
+            return;
+        };
+        let list = h.templates();
+        *cached_templates()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
+    }
+
+    /// Re-attach saved live `hc` terminal for the open project, or spawn a fresh one.
+    pub(in crate::app) fn hercode_restore_or_spawn(&mut self) {
+        if self.terminal.client.is_none() && self.terminal_enabled() {
+            self.start_terminal();
+        }
+        let repo = self.hercode_repo_name();
+        let saved = repo.as_deref().and_then(|name| {
+            self.terminal
+                .client
+                .as_ref()
+                .and_then(|c| c.as_herdr())
+                .and_then(|h| h.load_repo_tabs(name).into_iter().next())
+        });
+        if let Some(addr) = saved {
+            self.set_hercode_target(Some(addr.clone()));
+            self.new_editor_terminal(Some(format!("{HC_ATTACH_PREFIX}{addr}")));
+        } else {
+            self.new_editor_terminal(None);
+        }
+    }
+
+    /// Save currently attached `hc` addresses for this repo into `hercode.state`.
+    pub(in crate::app) fn hercode_save_workspace(&self) {
+        let (Some(repo), Some(h)) = (
+            self.hercode_repo_name(),
+            self.terminal.client.as_ref().and_then(|c| c.as_herdr()),
+        ) else {
+            return;
+        };
+        let addrs = h.active_addresses();
+        if !addrs.is_empty() {
+            h.save_repo_tabs(repo, addrs);
+        }
+    }
+
+    fn hercode_repo_name(&self) -> Option<String> {
+        self.editor
+            .root()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn set_hercode_target(&self, addr: Option<String>) {
+        *target_address_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = addr;
+    }
+
+    /// Currently targeted agent address (for `发送选区` and parent of `+ 子 Agent`).
+    pub(crate) fn hercode_target(&self) -> Option<String> {
+        let selected = target_address_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(addr) = selected {
+            return Some(addr);
+        }
+        if let Some(active_tab) = self.terminal.tabs.get(self.terminal.active)
+            && let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr())
+            && let Some(addr) = h.address_of(active_tab.id)
+        {
+            return Some(addr);
+        }
+        self.hercode_agents()
+            .into_iter()
+            .find(|a| a.status != AgentStatus::Finished)
+            .map(|a| a.address)
+    }
+
     /// Switch sidebar to the Agents view and ensure `herdr-core` is connected.
     pub(in crate::app) fn show_agents(&mut self) {
         self.set_sidebar_view(SidebarView::Agents);
@@ -76,6 +179,8 @@ impl App {
         if let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) {
             h.refresh_agents();
         }
+        self.refresh_hercode_templates();
+        self.hercode_save_workspace();
         self.request_redraw();
     }
 
@@ -98,13 +203,7 @@ impl App {
             .root()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let repo_name = self
-            .editor
-            .root()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_owned();
+        let repo_name = self.hercode_repo_name().unwrap_or_default();
 
         let matches = |a: &AgentInfo| -> bool {
             match filter {
@@ -156,7 +255,6 @@ impl App {
                 push_tree(a, 0, &visible, &mut used, &mut out);
             }
         }
-        // Fallback for any cyclic parent reference.
         for a in &visible {
             if !used.contains(&a.address) {
                 push_tree(a, 0, &visible, &mut used, &mut out);
@@ -215,6 +313,43 @@ impl App {
         )
     }
 
+    pub(crate) fn hercode_list_bottom(&self) -> f32 {
+        let panel = self.panel_rect();
+        let tpl_h = if self.hercode_templates().is_empty() {
+            0.0
+        } else {
+            AGENT_TEMPLATE_H
+        };
+        panel.bottom() - AGENT_FOOTER_H - tpl_h
+    }
+
+    pub(crate) fn hercode_template_chip(&self, idx: usize, count: usize) -> Rect {
+        let panel = self.panel_rect();
+        let y = panel.bottom() - AGENT_FOOTER_H - AGENT_TEMPLATE_H + 2.0;
+        let total = (panel.w - 16.0).max(0.0);
+        let gap = 4.0;
+        let n = count.max(1) as f32;
+        let w = ((total - gap * (n - 1.0)) / n).max(0.0);
+        Rect::new(panel.x + 8.0 + idx as f32 * (w + gap), y, w, 20.0)
+    }
+
+    pub(crate) fn hercode_send_button(&self) -> Rect {
+        let panel = self.panel_rect();
+        let w = ((panel.w - 20.0) / 2.0).max(0.0);
+        Rect::new(panel.x + 8.0, panel.bottom() - AGENT_FOOTER_H + 6.0, w, 26.0)
+    }
+
+    pub(crate) fn hercode_spawn_child_button(&self) -> Rect {
+        let panel = self.panel_rect();
+        let w = ((panel.w - 20.0) / 2.0).max(0.0);
+        Rect::new(
+            panel.x + 12.0 + w,
+            panel.bottom() - AGENT_FOOTER_H + 6.0,
+            w,
+            26.0,
+        )
+    }
+
     pub(crate) fn hercode_row_kill_button(&self, row: Rect) -> Rect {
         Rect::new(row.right() - 22.0, row.y + 6.0, 18.0, 18.0)
     }
@@ -223,18 +358,130 @@ impl App {
         Rect::new(row.right() - 42.0, row.y + 6.0, 18.0, 18.0)
     }
 
+    /// Extract active editor selection (or current line) with relative `path:Lstart-Lend`
+    /// and send it straight to the targeted `hc` agent via `terminal.send`.
+    pub(in crate::app) fn hercode_send_editor_context(&mut self) {
+        let Some(target) = self.hercode_target() else {
+            self.flash("没有可发送的 Agent 会话");
+            return;
+        };
+        let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) else {
+            self.flash("未连接到 herdr-core (hc)");
+            return;
+        };
+        let Some(doc) = self.editor.active() else {
+            self.flash("请先打开一个代码文件");
+            return;
+        };
+        let rel_path = doc
+            .path
+            .as_ref()
+            .map(|p| {
+                if let Some(root) = self.editor.root()
+                    && let Ok(rel) = p.strip_prefix(root)
+                {
+                    rel.to_string_lossy().into_owned()
+                } else {
+                    p.to_string_lossy().into_owned()
+                }
+            })
+            .unwrap_or_else(|| "untitled".to_owned());
+        let content = doc.text();
+        let sel = doc.selection;
+        let (range, start_line, end_line) = if sel.is_empty() {
+            let line = content.line_of(sel.head);
+            let span = content.line_span(line);
+            (span.start..span.end, line + 1, line + 1)
+        } else {
+            let r = sel.range();
+            let s = content.line_of(r.start) + 1;
+            let e = content.line_of(r.end.saturating_sub(1).max(r.start)) + 1;
+            (r, s, e)
+        };
+        let snippet = doc
+            .text_range(range.start, range.end)
+            .unwrap_or_default()
+            .trim_end_matches(['\n', '\r'])
+            .to_owned();
+        if snippet.trim().is_empty() {
+            self.flash("当前选区/行为空");
+            return;
+        }
+        let loc = if start_line == end_line {
+            format!("{rel_path}:L{start_line}")
+        } else {
+            format!("{rel_path}:L{start_line}-L{end_line}")
+        };
+        let payload = format!("[{loc}]\n```\n{snippet}\n```");
+        h.send_to_agent(target.clone(), payload);
+        self.flash(format!("已发送 {loc} → {target}"));
+    }
+
+    /// Spawn a child persistent terminal under the currently targeted agent.
+    pub(in crate::app) fn hercode_spawn_child(&mut self, template: Option<&str>) {
+        let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) else {
+            self.flash("未连接到 herdr-core (hc)");
+            return;
+        };
+        let parent = self.hercode_target();
+        let cwd = self
+            .editor
+            .root()
+            .map(|p| p.to_string_lossy().into_owned());
+        let argv = template.map(|tpl| {
+            let parent_flag = parent
+                .as_deref()
+                .map(|p| format!("--parent {p}"))
+                .unwrap_or_default();
+            let cwd_flag = cwd
+                .as_deref()
+                .map(|c| format!("--cwd '{}'", c.replace('\'', "'\\''")))
+                .unwrap_or_default();
+            vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                format!("hc run --bg {parent_flag} {cwd_flag} {tpl}"),
+            ]
+        });
+        let name = template.map(str::to_owned);
+        h.spawn_child_agent(parent.clone(), name, cwd, argv);
+        let msg = match (template, parent) {
+            (Some(t), Some(p)) => format!("已在 {p} 下启动模板 {t}"),
+            (Some(t), None) => format!("已启动模板 {t}"),
+            (None, Some(p)) => format!("已在 {p} 下新建子终端"),
+            (None, None) => "已新建持久终端".to_owned(),
+        };
+        self.flash(msg);
+    }
+
     /// Handle clicks inside the Agents sidebar body.
     pub(in crate::app) fn click_agents_view(&mut self, x: f32, y: f32) -> bool {
         if self.hercode_refresh_button().contains(x, y) {
             if let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr()) {
                 h.refresh_agents();
             }
+            self.refresh_hercode_templates();
             self.request_redraw();
             return true;
         }
         if self.hercode_new_button().contains(x, y) {
-            self.new_editor_terminal(None);
+            self.new_editor_terminal(Some("__hc_new__".to_owned()));
             return true;
+        }
+        if self.hercode_send_button().contains(x, y) {
+            self.hercode_send_editor_context();
+            return true;
+        }
+        if self.hercode_spawn_child_button().contains(x, y) {
+            self.hercode_spawn_child(None);
+            return true;
+        }
+        let templates = self.hercode_templates();
+        for (i, tpl) in templates.iter().enumerate() {
+            if self.hercode_template_chip(i, templates.len()).contains(x, y) {
+                self.hercode_spawn_child(Some(tpl));
+                return true;
+            }
         }
         for (i, filter) in AgentFilter::ALL.into_iter().enumerate() {
             if self.hercode_filter_rect(i).contains(x, y) {
@@ -243,9 +490,13 @@ impl App {
                 return true;
             }
         }
+        let list_bottom = self.hercode_list_bottom();
         let rows = self.hercode_agent_rows();
         for (i, item) in rows.iter().enumerate() {
             let row = self.hercode_agent_row(i);
+            if row.y > list_bottom {
+                break;
+            }
             if !row.contains(x, y) {
                 continue;
             }
@@ -267,6 +518,7 @@ impl App {
                 self.request_redraw();
                 return true;
             }
+            self.set_hercode_target(Some(item.info.address.clone()));
             self.open_hercode_agent(&item.info.address);
             return true;
         }
@@ -305,6 +557,7 @@ impl App {
             }
         }
         self.new_editor_terminal(Some(format!("{HC_ATTACH_PREFIX}{address}")));
+        self.hercode_save_workspace();
     }
 
     /// Focus the editor tab showing document `doc_id` if present.
