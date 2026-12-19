@@ -47,7 +47,8 @@ fn bundle(locale: Locale) -> &'static Bundle {
         // 隔离符会作为不可见字符进入复制的文本和宽度计算。
         bundle.set_use_isolating(false);
         for (file, source) in catalog::sources(locale) {
-            let resource = FluentResource::try_new((*source).to_owned())
+            let text = rebrand_ftl(source);
+            let resource = FluentResource::try_new(text)
                 .unwrap_or_else(|(_, errors)| panic!("{}/{file}.ftl：{errors:?}", locale.tag()));
             bundle
                 .add_resource(resource)
@@ -55,6 +56,64 @@ fn bundle(locale: Locale) -> &'static Bundle {
         }
         bundle
     })
+}
+
+/// 加载 Fluent 文案时将独立的 `Winc` 动态替换为 `HerCode`，免改上游 `.ftl` 文件。
+///
+/// 跳过注释、上游主题名及插件兼容性/保留前缀等需保持原义的条目，且只替换大写独立词，
+/// 不影响 `.winc/`、`winc://`、`WINC_`、`scoop update winc` 等技术标识。
+fn rebrand_ftl(source: &str) -> String {
+    const SKIP_PREFIXES: &[&str] = &[
+        "settings-theme-name-winc-",
+        "settings-plugin-requires-winc",
+        "settings-plugin-update-incompatible",
+        "settings-plugin-hidden-incompatible",
+        "cmd-cli-plugin-import-",
+        "cmd-cli-bad-link",
+        "config-plugin-reserved-env",
+    ];
+    let mut out = String::with_capacity(source.len() + 64);
+    let mut skip_entry = false;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            out.push_str(line);
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) && !trimmed.is_empty() {
+            skip_entry = SKIP_PREFIXES.iter().any(|p| trimmed.starts_with(p));
+        }
+        if skip_entry || !line.contains("Winc") {
+            out.push_str(line);
+            continue;
+        }
+        replace_winc_word(line, &mut out);
+    }
+    out
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '/' | ':' | '-')
+}
+
+fn replace_winc_word(line: &str, out: &mut String) {
+    let mut rest = line;
+    let mut prev: Option<char> = None;
+    while let Some(pos) = rest.find("Winc") {
+        let before = &rest[..pos];
+        out.push_str(before);
+        let left_char = before.chars().next_back().or(prev);
+        let after = &rest[pos + 4..];
+        let right_char = after.chars().next();
+        if left_char.is_some_and(is_ident_char) || right_char.is_some_and(is_ident_char) {
+            out.push_str("Winc");
+        } else {
+            out.push_str("HerCode");
+        }
+        prev = Some('c');
+        rest = after;
+    }
+    out.push_str(rest);
 }
 
 /// 所有消息都能用的变量 `$platform`：当前系统的名称，取 `macos`、`windows` 或 `linux`。

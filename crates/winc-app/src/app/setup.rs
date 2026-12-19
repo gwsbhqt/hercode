@@ -206,9 +206,33 @@ pub(crate) fn splash(t: f32) -> Option<Splash> {
 /// 的款式只有前两层。`build` 为 1 时与应用图标相同。图标的源码中找不到底板和丝带的标记时始终
 /// 返回完整的图标。
 pub(crate) fn logo_frame(icon: winc_config::AppIcon, size: u32, build: f32) -> Vec<u8> {
+    if let Some(src) = super::settings::app_icon::hercode_icon_source() {
+        return hercode_logo_frame(src, size, build);
+    }
     let source = super::settings::app_icon::svg(icon);
     let svg = posed(source, build).unwrap_or_else(|| source.to_owned());
     super::settings::app_icon::render_svg(&svg, size)
+}
+
+/// HerCode 主图标的平滑入场帧：由略小回弹至原大并同步淡入。
+fn hercode_logo_frame(src: &winc_preview::image::Pixels, size: u32, build: f32) -> Vec<u8> {
+    let alpha = stage(build, 0.0, 0.55);
+    let scale = (0.78 + 0.22 * overshoot(span(build, 0.0, 0.90))).clamp(0.5, 1.0);
+    let inner = (size as f32 * scale).round().clamp(1.0, size as f32) as u32;
+    let art = winc_preview::image::resize(src, inner, inner).rgba;
+    let mut canvas = vec![0u8; size as usize * size as usize * 4];
+    let edge = ((size - inner) / 2) as usize;
+    let row_bytes = inner as usize * 4;
+    for (y, row) in art.chunks_exact(row_bytes).enumerate() {
+        let dst = ((y + edge) * size as usize + edge) * 4;
+        for (s, d) in row.chunks_exact(4).zip(canvas[dst..dst + row_bytes].chunks_exact_mut(4)) {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = (s[3] as f32 * alpha).round() as u8;
+        }
+    }
+    canvas
 }
 
 /// 返回逐层出现进行到 `build` 时图标源码 `icon` 的 SVG 源码：在各层外套一个分组，写入当前的

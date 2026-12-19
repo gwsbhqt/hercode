@@ -25,8 +25,23 @@ pub(in crate::app) fn render_svg(source: &str, size: u32) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// HerCode 主应用图标 PNG（编译期内嵌，不改动上游 `assets/icon.svg` 与 `app-icons/`）。
+const HERCODE_ICON_PNG: &[u8] = include_bytes!("../../../../../assets/hercode/icon.png");
+
+/// 解码并缓存 HerCode 主应用图标原始像素。
+pub(in crate::app) fn hercode_icon_source() -> Option<&'static winc_preview::image::Pixels> {
+    static SOURCE: std::sync::OnceLock<Option<winc_preview::image::Pixels>> =
+        std::sync::OnceLock::new();
+    SOURCE
+        .get_or_init(|| winc_preview::image::decode_bytes(HERCODE_ICON_PNG).ok())
+        .as_ref()
+}
+
 /// 返回款式 `icon` 渲染成边长 `size`（物理像素）的 RGBA 像素（不预乘）；渲染失败时为空。
 pub(crate) fn render(icon: AppIcon, size: u32) -> Vec<u8> {
+    if let Some(src) = hercode_icon_source() {
+        return winc_preview::image::resize(src, size, size).rgba;
+    }
     render_svg(svg(icon), size)
 }
 
