@@ -42,10 +42,20 @@ impl AgentStatus {
 pub struct AgentInfo {
     pub address: String,
     pub name: String,
+    pub parent: Option<String>,
     pub agent: String,
     pub cwd: String,
+    pub title: String,
     pub where_label: String,
+    pub turn: u64,
     pub status: AgentStatus,
+    pub status_kind: Option<String>,
+    pub status_msg: String,
+    pub status_app: String,
+    pub status_task: String,
+    pub status_progress: Option<u8>,
+    pub labels: Vec<(String, String)>,
+    pub template: Option<String>,
     pub exit_code: Option<i64>,
     pub keep: bool,
 }
@@ -66,11 +76,39 @@ impl AgentInfo {
     pub fn display_title(&self) -> &str {
         if !self.name.is_empty() {
             &self.name
+        } else if !self.status_app.is_empty() {
+            &self.status_app
         } else if !self.agent.is_empty() {
             &self.agent
+        } else if !self.title.is_empty() {
+            &self.title
         } else {
             &self.address
         }
+    }
+
+    pub fn label_value(&self, key: &str) -> Option<&str> {
+        self.labels
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Concise secondary status phrase including OSC 7501 `kind` / `msg` / `task` when present.
+    pub fn status_detail(&self) -> String {
+        if !self.status_msg.is_empty() {
+            return format!("{} · {}", self.status.label(), self.status_msg);
+        }
+        if let Some(kind) = self.status_kind.as_deref().filter(|s| !s.is_empty()) {
+            return format!("{} · {kind}", self.status.label());
+        }
+        if !self.status_task.is_empty() {
+            return format!("{} · {}", self.status.label(), self.status_task);
+        }
+        if let Some(pct) = self.status_progress {
+            return format!("{} · {pct}%", self.status.label());
+        }
+        self.status.label().to_owned()
     }
 }
 
@@ -193,6 +231,10 @@ impl Shared {
             return;
         };
         let Some(id_num) = json.get("id").and_then(Json::as_number) else {
+            // Unsolicited JSON-RPC notification on channel 0 (e.g., future hc versions).
+            if let Some(params) = json.get("params") {
+                self.apply_event_payload(params);
+            }
             return;
         };
         let id = id_num as u64;
@@ -436,12 +478,15 @@ impl HcClient {
         Ok(())
     }
 
-    pub fn run_terminal(
+    pub fn run_terminal_with_options(
         &self,
         cwd: Option<&str>,
         argv: Option<Vec<String>>,
         cols: u16,
         rows: u16,
+        name: Option<&str>,
+        parent: Option<&str>,
+        labels: &[(String, String)],
     ) -> Result<String, String> {
         let mut items: Vec<(&str, Json)> = vec![
             ("keep", Json::Bool(true)),
@@ -460,12 +505,38 @@ impl HcClient {
                 Json::Array(args.into_iter().map(Json::String).collect()),
             ));
         }
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            items.push(("name", Json::String(n.to_owned())));
+        }
+        if let Some(p) = parent.filter(|s| !s.is_empty()) {
+            items.push(("parent", Json::String(p.to_owned())));
+        }
+        if !labels.is_empty() {
+            items.push((
+                "labels",
+                Json::object(
+                    labels
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), Json::String(v.clone()))),
+                ),
+            ));
+        }
         let res = self.call("terminal.run", Json::object(items))?;
         res.get("address")
             .or_else(|| res.get("terminal").and_then(|t| t.get("address")))
             .and_then(Json::as_str)
             .map(str::to_owned)
             .ok_or_else(|| "hc terminal.run missing address".to_owned())
+    }
+
+    pub fn run_terminal(
+        &self,
+        cwd: Option<&str>,
+        argv: Option<Vec<String>>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<String, String> {
+        self.run_terminal_with_options(cwd, argv, cols, rows, None, None, &[])
     }
 
     pub fn attach(
@@ -541,6 +612,107 @@ impl HcClient {
         );
     }
 
+    pub fn remove_terminal(&self, address: &str) -> Result<(), String> {
+        self.call(
+            "terminal.rm",
+            Json::object([("terminal", Json::String(address.to_owned()))]),
+        )?;
+        Ok(())
+    }
+
+    pub fn interrupt_terminal(&self, address: &str) -> Result<(), String> {
+        self.call(
+            "terminal.interrupt",
+            Json::object([("terminal", Json::String(address.to_owned()))]),
+        )?;
+        Ok(())
+    }
+
+    pub fn send_text(&self, address: &str, text: &str, force: bool) -> Result<Json, String> {
+        self.call(
+            "terminal.send",
+            Json::object([
+                ("terminal", Json::String(address.to_owned())),
+                ("text", Json::String(text.to_owned())),
+                ("force", Json::Bool(force)),
+            ]),
+        )
+    }
+
+    pub fn read_screen(&self, address: &str, lines: Option<u32>) -> Result<String, String> {
+        let mut items = vec![("terminal", Json::String(address.to_owned()))];
+        if let Some(n) = lines {
+            items.push(("lines", Json::Number(n as f64)));
+        }
+        let res = self.call("terminal.read", Json::object(items))?;
+        Ok(res
+            .get("text")
+            .or_else(|| res.get("output"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned())
+    }
+
+    pub fn label_terminal(&self, address: &str, labels: &[(String, String)]) -> Result<(), String> {
+        let map = Json::object(
+            labels
+                .iter()
+                .map(|(k, v)| (k.as_str(), Json::String(v.clone()))),
+        );
+        self.call(
+            "terminal.label",
+            Json::object([
+                ("terminal", Json::String(address.to_owned())),
+                ("labels", map),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    pub fn list_templates(&self) -> Result<Vec<String>, String> {
+        let res = self.call("templates.list", Json::object([] as [(&str, Json); 0]))?;
+        Ok(res
+            .get("templates")
+            .and_then(Json::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.as_str()
+                            .or_else(|| item.get("name").and_then(Json::as_str))
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub fn doc_get(&self, name: &str) -> Result<Option<(u64, Json)>, String> {
+        let res = self.call(
+            "doc.get",
+            Json::object([("name", Json::String(name.to_owned()))]),
+        )?;
+        let Some(doc) = res.get("value").or_else(|| res.get("doc")) else {
+            return Ok(None);
+        };
+        let version = res
+            .get("version")
+            .and_then(Json::as_number)
+            .unwrap_or(0.0) as u64;
+        Ok(Some((version, doc.clone())))
+    }
+
+    pub fn doc_set(&self, name: &str, version: u64, value: Json) -> Result<Json, String> {
+        self.call(
+            "doc.set",
+            Json::object([
+                ("name", Json::String(name.to_owned())),
+                ("version", Json::Number(version as f64)),
+                ("value", value),
+            ]),
+        )
+    }
+
     pub fn agents_snapshot(&self) -> (u64, Vec<AgentInfo>) {
         let rev = self.shared.agents_rev.load(Ordering::Acquire);
         let list = self
@@ -564,6 +736,11 @@ pub fn parse_agent_info(json: &Json) -> Option<AgentInfo> {
         .and_then(Json::as_str)
         .unwrap_or("")
         .to_owned();
+    let parent = json
+        .get("parent")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let agent = json
         .get("agent")
         .and_then(Json::as_str)
@@ -581,24 +758,68 @@ pub fn parse_agent_info(json: &Json) -> Option<AgentInfo> {
         .or_else(|| json.get("cwd").and_then(Json::as_str))
         .unwrap_or("")
         .to_owned();
+    let title = json
+        .get("title")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_owned();
     let where_label = json
         .get("where")
         .and_then(Json::as_str)
         .unwrap_or("")
         .to_owned();
+    let turn = json
+        .get("turn")
+        .and_then(Json::as_number)
+        .unwrap_or(0.0) as u64;
+    let template = json
+        .get("template")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let labels = json
+        .get("labels")
+        .and_then(Json::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
     let exit_code = json
         .get("exit_code")
         .and_then(Json::as_number)
         .map(|n| n as i64);
     let keep = json.get("keep").and_then(Json::as_bool).unwrap_or(false);
+    let status_obj = json.get("status").filter(|v| v.as_object().is_some());
+    let status_kind = status_obj
+        .and_then(|s| s.get("kind"))
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status_msg = status_obj
+        .and_then(|s| s.get("msg"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let status_app = status_obj
+        .and_then(|s| s.get("app"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let status_task = status_obj
+        .and_then(|s| s.get("title"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let status_progress = status_obj
+        .and_then(|s| s.get("progress"))
+        .and_then(Json::as_number)
+        .map(|n| n.clamp(0.0, 100.0) as u8);
     let raw_status = json
         .get("status")
         .and_then(Json::as_str)
-        .or_else(|| {
-            json.get("status")
-                .and_then(|s| s.get("state"))
-                .and_then(Json::as_str)
-        })
+        .or_else(|| status_obj.and_then(|s| s.get("state")).and_then(Json::as_str))
         .or_else(|| json.get("state").and_then(Json::as_str))
         .unwrap_or("live");
     let status = if exit_code.is_some() || json.get("finished_ms").and_then(Json::as_number).is_some()
@@ -617,10 +838,20 @@ pub fn parse_agent_info(json: &Json) -> Option<AgentInfo> {
     Some(AgentInfo {
         address,
         name,
+        parent,
         agent,
         cwd,
+        title,
         where_label,
+        turn,
         status,
+        status_kind,
+        status_msg,
+        status_app,
+        status_task,
+        status_progress,
+        labels,
+        template,
         exit_code,
         keep,
     })
@@ -632,13 +863,19 @@ mod tests {
 
     #[test]
     fn parses_live_hc_terminal_entry() {
-        let sample = r#"{"address":"t1","cwd":"/tmp/demo","exit_code":null,"foreground":{"name":"claude","cwd":"/tmp/demo/wt"},"keep":true,"state":"live","status":"blocked"}"#;
+        let sample = r#"{"address":"t7","name":"review","parent":"t3","cwd":"/tmp/demo","exit_code":null,"foreground":{"name":"claude","cwd":"/tmp/demo/wt"},"keep":true,"labels":{"hercode.repo":"hercode"},"state":"live","status":{"state":"blocked","kind":"permission","msg":"Allow cargo build?","app":"claude","title":"Review PR"},"turn":4}"#;
         let json = Json::parse(sample).unwrap();
         let info = parse_agent_info(&json).unwrap();
-        assert_eq!(info.address, "t1");
+        assert_eq!(info.address, "t7");
+        assert_eq!(info.name, "review");
+        assert_eq!(info.parent.as_deref(), Some("t3"));
         assert_eq!(info.agent, "claude");
         assert_eq!(info.cwd, "/tmp/demo/wt");
         assert_eq!(info.status, AgentStatus::Attention);
+        assert_eq!(info.status_kind.as_deref(), Some("permission"));
+        assert_eq!(info.status_detail(), "等待确认 · Allow cargo build?");
+        assert_eq!(info.label_value("hercode.repo"), Some("hercode"));
+        assert_eq!(info.turn, 4);
         assert!(info.keep);
     }
 }

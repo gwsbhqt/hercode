@@ -195,6 +195,42 @@ impl HcBridge {
     pub fn wake(&self) {
         (self.wake)();
     }
+
+    pub fn refresh_agents(&self) {
+        let hc = self.hc.clone();
+        let wake = Arc::clone(&self.wake);
+        let _ = thread::Builder::new()
+            .name("hercode-hc-refresh".into())
+            .spawn(move || {
+                let _ = hc.list_terminals();
+                wake();
+            });
+    }
+
+    pub fn interrupt_agent(&self, address: String) {
+        let hc = self.hc.clone();
+        let wake = Arc::clone(&self.wake);
+        let _ = thread::Builder::new()
+            .name("hercode-hc-interrupt".into())
+            .spawn(move || {
+                let _ = hc.interrupt_terminal(&address);
+                let _ = hc.list_terminals();
+                wake();
+            });
+    }
+
+    pub fn kill_and_remove_agent(&self, address: String) {
+        let hc = self.hc.clone();
+        let wake = Arc::clone(&self.wake);
+        let _ = thread::Builder::new()
+            .name("hercode-hc-rm".into())
+            .spawn(move || {
+                hc.kill_terminal(&address);
+                let _ = hc.remove_terminal(&address);
+                let _ = hc.list_terminals();
+                wake();
+            });
+    }
 }
 
 fn push_msg(inbox: &Mutex<VecDeque<FromHelper>>, wake: &(dyn Fn() + Send + Sync), msg: FromHelper) {
@@ -220,22 +256,34 @@ fn spawn_open(
         .spawn(move || {
             let address = match existing_address {
                 Some(addr) => addr,
-                None => match hc.run_terminal(
-                    cwd.as_deref(),
-                    argv,
-                    size.cols.max(1),
-                    size.rows.max(1),
-                ) {
-                    Ok(addr) => addr,
-                    Err(err) => {
-                        cmds.push(Cmd::OpenFailed {
-                            tab,
-                            program: "herdr-core".to_owned(),
-                            error: err,
-                        });
-                        return;
+                None => {
+                    let labels: Vec<(String, String)> = cwd
+                        .as_deref()
+                        .and_then(|p| std::path::Path::new(p).file_name())
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|repo| vec![("hercode.repo".to_owned(), repo.to_owned())])
+                        .unwrap_or_default();
+                    match hc.run_terminal_with_options(
+                        cwd.as_deref(),
+                        argv,
+                        size.cols.max(1),
+                        size.rows.max(1),
+                        None,
+                        None,
+                        &labels,
+                    ) {
+                        Ok(addr) => addr,
+                        Err(err) => {
+                            cmds.push(Cmd::OpenFailed {
+                                tab,
+                                program: "herdr-core".to_owned(),
+                                error: err,
+                            });
+                            return;
+                        }
                     }
-                },
+                }
             };
             let stream_cmds = Arc::clone(&cmds);
             let sink = Arc::new(move |event: ChannelEvent| {
