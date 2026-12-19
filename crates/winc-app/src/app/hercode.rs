@@ -162,8 +162,8 @@ impl App {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = addr;
     }
 
-    /// Currently targeted agent address (for `发送选区` and parent of `+ 子 Agent`).
-    /// Priority: explicit live selection → active attached tab → first live agent in this repo → first live agent.
+    /// Currently targeted session address (single source of truth for sidebar highlight & code send).
+    /// Priority: currently focused terminal tab → last explicit live selection → first live in repo → first live.
     pub(crate) fn hercode_target(&self) -> Option<String> {
         let agents = self.hercode_agents();
         let is_live = |addr: &str| {
@@ -171,18 +171,19 @@ impl App {
                 .iter()
                 .any(|a| a.address == addr && a.status != AgentStatus::Finished)
         };
+        if self.editor.active().is_some_and(|doc| doc.terminal)
+            && let Some(active_tab) = self.terminal.tabs.get(self.terminal.active)
+            && let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr())
+            && let Some(addr) = h.address_of(active_tab.id)
+            && is_live(&addr)
+        {
+            return Some(addr);
+        }
         let selected = target_address_slot()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(addr) = selected.filter(|a| is_live(a)) {
-            return Some(addr);
-        }
-        if let Some(active_tab) = self.terminal.tabs.get(self.terminal.active)
-            && let Some(h) = self.terminal.client.as_ref().and_then(|c| c.as_herdr())
-            && let Some(addr) = h.address_of(active_tab.id)
-            && is_live(&addr)
-        {
             return Some(addr);
         }
         let repo_root = self

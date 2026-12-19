@@ -145,9 +145,8 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         let agent = &item.info;
         let hovered = row.contains(mouse.0, mouse.1);
         let is_open = app.hercode_is_open(&agent.address);
-        let is_active = app.hercode_is_active_tab(&agent.address);
         let is_target = target.as_deref() == Some(agent.address.as_str());
-        if is_target || is_active {
+        if is_target {
             frame.rect_clipped(row, RADIUS_ROW, p.selected.alpha(0.65), clip);
             let bar = Rect::new(row.x + 1.0, row.y + 8.0, 2.5, (row.h - 16.0).max(0.0));
             let bar_color = if agent.status == AgentStatus::Attention {
@@ -232,7 +231,7 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         let raw_title = agent.display_title();
         let title = ellipsize(frame, &raw_title, app.fonts.ui, title_w);
         let top_rect = Rect::new(text_x, row.y + 4.0, title_w, 18.0);
-        let title_color = if is_open || is_target || is_active {
+        let title_color = if is_open || is_target {
             p.text
         } else {
             p.text_muted
