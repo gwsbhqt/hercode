@@ -73,18 +73,41 @@ impl AgentInfo {
         self.cwd.clone()
     }
 
-    pub fn display_title(&self) -> &str {
-        if !self.name.is_empty() {
-            &self.name
-        } else if !self.status_app.is_empty() {
-            &self.status_app
-        } else if !self.agent.is_empty() {
-            &self.agent
-        } else if !self.title.is_empty() {
-            &self.title
-        } else {
-            &self.address
+    pub fn is_plain_shell(&self) -> bool {
+        if !self.name.is_empty() || !self.status_app.is_empty() {
+            return false;
         }
+        matches!(
+            self.agent.as_str(),
+            "" | "fish" | "zsh" | "bash" | "sh" | "nu" | "pwsh" | "elvish"
+        )
+    }
+
+    pub fn display_title(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        if !self.status_app.is_empty() {
+            return self.status_app.clone();
+        }
+        if !self.is_plain_shell() && !self.agent.is_empty() {
+            return self.agent.clone();
+        }
+        let short = self.short_cwd();
+        if short == "~" {
+            return "~".to_owned();
+        }
+        if let Some(base) = std::path::Path::new(&self.cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            return base.to_owned();
+        }
+        if !self.title.is_empty() {
+            return self.title.clone();
+        }
+        "终端".to_owned()
     }
 
     pub fn label_value(&self, key: &str) -> Option<&str> {

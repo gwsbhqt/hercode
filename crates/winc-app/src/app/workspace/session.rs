@@ -317,6 +317,9 @@ impl App {
             SidebarView::Commit => self.commit_view_focus(),
             SidebarView::Agents => Focus::Terminal,
         };
+        if self.panels.sidebar.view == SidebarView::Agents {
+            self.ensure_hercode_connected();
+        }
         self.set_focus(focus);
 
         let Some(root) = self.editor.root().map(Path::to_path_buf) else {

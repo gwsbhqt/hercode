@@ -638,6 +638,7 @@ impl App {
                         .filter(|s| {
                             s.starts_with(crate::app::hercode::HC_ATTACH_PREFIX)
                                 || *s == "__hc_new__"
+                                || s.starts_with("__hc_tpl__:")
                         })
                 {
                     (Some(attach.as_bytes().to_vec()), Vec::new(), false, dir.clone())
@@ -682,7 +683,9 @@ impl App {
                 let mut tab = TermTab::new(id, size);
                 tab.slack = slack;
                 tab.name = names.get(i).cloned().unwrap_or_default();
-                tab.shell = chosen;
+                tab.shell = chosen.filter(|s| {
+                    *s != "__hc_new__" && !s.starts_with("__hc_tpl__:")
+                });
                 tab.typed = typed;
                 tab.output = output;
                 tab.set_host_shown(host.is_some() && host != open_host);

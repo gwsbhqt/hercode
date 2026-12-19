@@ -62,13 +62,21 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
     let active_filter = app.hercode_filter();
     let mouse = app.mouse();
 
-    // Header row: title + count + `↻` refresh + `+` new persistent `hc` terminal.
+    // Header row: live indicator dot + `会话 (N)` + `↻` refresh + `+` new terminal.
+    let dot_r = 3.0;
+    let status_dot_c = if connected { SAGE_WORKING } else { CLAY_FINISHED };
+    frame.rect_clipped(
+        Rect::new(clip.x + 12.0, clip.y + 15.0 - dot_r, dot_r * 2.0, dot_r * 2.0),
+        dot_r,
+        status_dot_c,
+        clip,
+    );
     let header_title = if connected {
-        format!("Agents ({total})")
+        format!("会话 ({total})")
     } else {
-        "Agents · 离线".to_owned()
+        "会话 · 未连接".to_owned()
     };
-    let header_rect = Rect::new(clip.x + 12.0, clip.y, (clip.w - 68.0).max(0.0), 30.0);
+    let header_rect = Rect::new(clip.x + 24.0, clip.y, (clip.w - 80.0).max(0.0), 30.0);
     label(
         frame,
         app,
@@ -121,13 +129,44 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         .root()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if !connected {
+        let empty_rect = Rect::new(clip.x + 12.0, clip.y + 66.0, (clip.w - 24.0).max(0.0), 22.0);
+        label(
+            frame,
+            app,
+            app.fonts.ui_small,
+            (empty_rect.x, empty_rect),
+            "后台会话服务 (hc) 未连接",
+            p.text_muted,
+            clip,
+        );
+        let btn = app.hercode_reconnect_button();
+        let hovered = btn.contains(mouse.0, mouse.1);
+        frame.rect_clipped(
+            btn,
+            RADIUS_ROW,
+            if hovered { p.selected } else { p.hover },
+            clip,
+        );
+        let txt = "重新连接";
+        let tw = frame.measure(Font::ui(app.fonts.ui_small), txt);
+        label(
+            frame,
+            app,
+            app.fonts.ui_small,
+            ((btn.x + (btn.w - tw) / 2.0).round(), btn),
+            txt,
+            p.text,
+            clip,
+        );
+        return;
+    }
+
     if rows.is_empty() {
-        let msg = if !connected {
-            "未检测到 herdr-core (hc)"
-        } else if total == 0 {
-            "暂无会话，点 + 新建终端"
+        let msg = if total == 0 {
+            "暂无会话，点下方按钮新建"
         } else {
-            "当前筛选无会话"
+            "当前筛选下没有会话"
         };
         let empty_rect = Rect::new(clip.x + 12.0, clip.y + 68.0, (clip.w - 24.0).max(0.0), 24.0);
         label(
@@ -230,10 +269,11 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             addr_w + 14.0
         };
 
-        // Line 1: title (`reviewer` / `fish` / task).
+        // Line 1: human-readable session title (`debugger` / `hercode` / `~`).
         let text_x = row.x + indent + 22.0;
         let title_w = (row.right() - text_x - right_reserved).max(0.0);
-        let title = ellipsize(frame, agent.display_title(), app.fonts.ui, title_w);
+        let raw_title = agent.display_title();
+        let title = ellipsize(frame, &raw_title, app.fonts.ui, title_w);
         let top_rect = Rect::new(text_x, row.y + 4.0, title_w, 18.0);
         let title_color = if is_open || is_target || is_active {
             p.text
@@ -250,21 +290,31 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             clip,
         );
 
-        // Line 2: compact status + relative dir (no redundant workspace path) + open marker.
-        let loc = if !repo_root.is_empty() && agent.cwd == repo_root {
-            "当前目录".to_owned()
+        // Line 2: concise kind/status + open/background + external dir only when outside workspace.
+        let kind_or_status = if agent.status == AgentStatus::Idle && agent.status_msg.is_empty() {
+            if agent.is_plain_shell() {
+                "终端".to_owned()
+            } else {
+                "Agent".to_owned()
+            }
+        } else {
+            agent.status_detail()
+        };
+        let state_tag = if is_open { "已打开" } else { "后台" };
+        let extra_loc = if !repo_root.is_empty() && agent.cwd == repo_root {
+            None
         } else if !repo_root.is_empty()
             && let Some(rel) = agent.cwd.strip_prefix(&repo_root)
             && let Some(sub) = rel.strip_prefix('/')
         {
-            sub.to_owned()
+            Some(sub.to_owned())
         } else {
-            agent.short_cwd()
+            let short = agent.short_cwd();
+            (short != raw_title).then_some(short)
         };
-        let sub_text = if is_open {
-            format!("{} · 已打开 · {}", agent.status_detail(), loc)
-        } else {
-            format!("{} · {}", agent.status_detail(), loc)
+        let sub_text = match extra_loc {
+            Some(loc) => format!("{kind_or_status} · {state_tag} · {loc}"),
+            None => format!("{kind_or_status} · {state_tag}"),
         };
         let sub_w = (row.right() - text_x - 6.0).max(0.0);
         let sub = ellipsize(frame, &sub_text, app.fonts.ui_small, sub_w);
@@ -294,7 +344,7 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         clip,
     );
 
-    // Optional template chips row (`debugger` / `implementer` / `reviewer`) with clear label.
+    // Optional template chips row (`debugger` / `implementer` / `reviewer`) — clicks open live tab.
     let templates = app.hercode_templates();
     if !templates.is_empty() {
         let lbl_y = clip.bottom() - crate::app::hercode::AGENT_FOOTER_H - 40.0;
@@ -304,7 +354,7 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             app,
             app.fonts.ui_small,
             (lbl_rect.x, lbl_rect),
-            "启动角色",
+            "快速启动 Agent",
             p.text_muted,
             clip,
         );
@@ -331,34 +381,52 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         );
     }
 
-    // Bottom quick-action strip (`发给 t8` | `+ 子 Agent`).
-    let has_file = app.editor.active().is_some();
-    let send_label = match &target {
-        Some(addr) => format!("发给 {addr}"),
-        None => "发给 Agent".to_owned(),
-    };
-    let send_btn = app.hercode_send_button();
-    let child_btn = app.hercode_spawn_child_button();
-    for (rect, text, enabled) in [
-        (send_btn, send_label.as_str(), has_file && target.is_some()),
-        (child_btn, "+ 子 Agent", app.hercode_connected()),
-    ] {
-        let hovered = enabled && rect.contains(mouse.0, mouse.1);
+    // Adaptive bottom action strip: show `发送选区 → tXX` only when a code file is open.
+    if app.hercode_show_send_button() {
+        let send_btn = app.hercode_send_button();
+        let send_label = match &target {
+            Some(addr) => format!("发选区 → {addr}"),
+            None => "发选区".to_owned(),
+        };
+        let hovered = send_btn.contains(mouse.0, mouse.1);
         frame.rect_clipped(
-            rect,
+            send_btn,
             RADIUS_ROW,
-            if hovered { p.selected } else { p.hover },
+            if hovered {
+                SAGE_WORKING.alpha(0.35)
+            } else {
+                SAGE_WORKING.alpha(0.22)
+            },
             clip,
         );
-        let tw = frame.measure(Font::ui(app.fonts.ui_small), text);
-        let tx = (rect.x + (rect.w - tw) / 2.0).round();
-        let tc = if !enabled {
-            p.text_dim
-        } else if hovered {
-            p.text
-        } else {
-            p.text_muted
-        };
-        label(frame, app, app.fonts.ui_small, (tx, rect), text, tc, clip);
+        let tw = frame.measure(Font::ui(app.fonts.ui_small), &send_label);
+        label(
+            frame,
+            app,
+            app.fonts.ui_small,
+            ((send_btn.x + (send_btn.w - tw) / 2.0).round(), send_btn),
+            &send_label,
+            p.text,
+            clip,
+        );
     }
+    let new_btn = app.hercode_primary_new_button();
+    let new_hovered = new_btn.contains(mouse.0, mouse.1);
+    frame.rect_clipped(
+        new_btn,
+        RADIUS_ROW,
+        if new_hovered { p.selected } else { p.hover },
+        clip,
+    );
+    let new_txt = "+ 新建终端";
+    let tw = frame.measure(Font::ui(app.fonts.ui_small), new_txt);
+    label(
+        frame,
+        app,
+        app.fonts.ui_small,
+        ((new_btn.x + (new_btn.w - tw) / 2.0).round(), new_btn),
+        new_txt,
+        if new_hovered { p.text } else { p.text_muted },
+        clip,
+    );
 }

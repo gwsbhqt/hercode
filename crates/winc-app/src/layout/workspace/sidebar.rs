@@ -150,7 +150,7 @@ impl SidebarView {
             SidebarView::Commit => {
                 with_key(t!("workspace-sidebar-commit"), Some(Action::ShowCommit))
             }
-            SidebarView::Agents => "Agents".to_owned(),
+            SidebarView::Agents => "会话".to_owned(),
         }
     }
 }

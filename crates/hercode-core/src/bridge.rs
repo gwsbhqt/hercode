@@ -391,6 +391,8 @@ fn spawn_open(
     existing_address: Option<String>,
     cwd: Option<String>,
     argv: Option<Vec<String>>,
+    name: Option<String>,
+    parent: Option<String>,
     size: Size,
     scrollback: u32,
 ) {
@@ -418,8 +420,8 @@ fn spawn_open(
                         argv,
                         size.cols.max(1),
                         size.rows.max(1),
-                        None,
-                        None,
+                        name.as_deref(),
+                        parent.as_deref(),
                         &labels,
                     ) {
                         Ok(addr) => addr,
@@ -526,6 +528,8 @@ fn worker_loop(
                     Arc::clone(&cmds),
                     tab,
                     Some(address),
+                    None,
+                    None,
                     None,
                     None,
                     size,
@@ -740,13 +744,66 @@ fn worker_loop(
                             Some(addr.to_owned()),
                             None,
                             None,
+                            None,
+                            None,
+                            size,
+                            scrollback,
+                        );
+                        continue;
+                    }
+                    let cwd_str = String::from_utf8_lossy(&cwd).into_owned();
+                    if let Some(spec) = prog_str
+                        .and_then(|s| s.strip_prefix("__hc_tpl__:"))
+                        .filter(|s| !s.is_empty())
+                    {
+                        let (tpl, parent) = match spec.split_once('@') {
+                            Some((t, p)) if !p.is_empty() => (t, Some(p.to_owned())),
+                            _ => (spec, None),
+                        };
+                        let Some(cmd) = crate::socket::read_template_command(tpl) else {
+                            cmds.push(Cmd::OpenFailed {
+                                tab,
+                                address: None,
+                                program: tpl.to_owned(),
+                                error: format!("模板 {tpl} 缺少 command 配置"),
+                            });
+                            continue;
+                        };
+                        let (_, agents) = hc.agents_snapshot();
+                        if let Some(live) = agents
+                            .iter()
+                            .find(|a| a.name == tpl && a.status != crate::client::AgentStatus::Finished)
+                        {
+                            spawn_open(
+                                hc.clone(),
+                                Arc::clone(&cmds),
+                                tab,
+                                Some(live.address.clone()),
+                                None,
+                                None,
+                                None,
+                                None,
+                                size,
+                                scrollback,
+                            );
+                            continue;
+                        }
+                        let argv = Some(vec!["/bin/sh".to_owned(), "-lc".to_owned(), cmd]);
+                        spawn_open(
+                            hc.clone(),
+                            Arc::clone(&cmds),
+                            tab,
+                            None,
+                            Some(cwd_str),
+                            argv,
+                            Some(tpl.to_owned()),
+                            parent,
                             size,
                             scrollback,
                         );
                         continue;
                     }
                     let force_new = prog_str == Some("__hc_new__");
-                    let cwd_str = String::from_utf8_lossy(&cwd).into_owned();
                     let argv = if force_new {
                         None
                     } else {
@@ -764,25 +821,39 @@ fn worker_loop(
                             .file_name()
                             .and_then(|s| s.to_str())
                             .filter(|s| !s.is_empty())
-                        && let Ok(Some((_, winc_config::Json::Object(map)))) =
-                            hc.doc_get("hercode.state")
-                        && let Some(items) = map.get(repo).and_then(winc_config::Json::as_array)
                     {
                         let (_, agents) = hc.agents_snapshot();
                         let attached: std::collections::HashSet<&str> =
                             tabs.values().map(|s| s.address.as_str()).collect();
-                        existing = items
-                            .iter()
-                            .filter_map(winc_config::Json::as_str)
-                            .find(|addr| {
-                                !attached.contains(addr)
-                                    && !pending_claims.contains(*addr)
-                                    && agents.iter().any(|a| {
-                                        a.address == *addr
-                                            && a.status != crate::client::AgentStatus::Finished
-                                    })
-                            })
-                            .map(str::to_owned);
+                        if let Ok(Some((_, winc_config::Json::Object(map)))) =
+                            hc.doc_get("hercode.state")
+                            && let Some(items) = map.get(repo).and_then(winc_config::Json::as_array)
+                        {
+                            existing = items
+                                .iter()
+                                .filter_map(winc_config::Json::as_str)
+                                .find(|addr| {
+                                    !attached.contains(addr)
+                                        && !pending_claims.contains(*addr)
+                                        && agents.iter().any(|a| {
+                                            a.address == *addr
+                                                && a.status != crate::client::AgentStatus::Finished
+                                        })
+                                })
+                                .map(str::to_owned);
+                        }
+                        if existing.is_none() {
+                            existing = agents
+                                .iter()
+                                .find(|a| {
+                                    a.status != crate::client::AgentStatus::Finished
+                                        && !attached.contains(a.address.as_str())
+                                        && !pending_claims.contains(&a.address)
+                                        && (a.label_value("hercode.repo") == Some(repo)
+                                            || a.cwd == cwd_str)
+                                })
+                                .map(|a| a.address.clone());
+                        }
                         if let Some(ref addr) = existing {
                             pending_claims.insert(addr.clone());
                         }
@@ -794,6 +865,8 @@ fn worker_loop(
                         existing,
                         Some(cwd_str),
                         argv,
+                        None,
+                        None,
                         size,
                         scrollback,
                     );
