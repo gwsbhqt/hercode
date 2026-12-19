@@ -474,7 +474,11 @@ pub fn run() {
                     app.show_startup_view();
                 }
             }
-            None => {}
+            None => {
+                if args.diffs.is_empty() && args.merges.is_empty() {
+                    app.show_startup_view();
+                }
+            }
         }
         app.open_diffs(&args.diffs);
         app.start_merges(&args.merges);

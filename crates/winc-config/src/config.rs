@@ -790,11 +790,11 @@ impl PathSeparator {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StartupView {
     /// 开始页。
-    #[default]
     StartPage,
     /// 一个未命名文件。
     NewFile,
     /// 编辑区中的一个终端。
+    #[default]
     Terminal,
 }
 

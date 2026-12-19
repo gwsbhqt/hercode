@@ -1269,7 +1269,10 @@ impl Winc {
         if let Some(key) = hidden {
             if let Some(app) = self.by_key(key) {
                 match &folder {
-                    Some(folder) => app.open_folder_now(folder),
+                    Some(folder) => {
+                        app.open_folder_now(folder);
+                        app.show_startup_view();
+                    }
                     None => app.show_startup_view(),
                 }
                 app.set_activation(token);
@@ -1331,7 +1334,10 @@ impl Winc {
         self.activate(key);
         let app = self.by_key(key)?;
         match &folder {
-            Some(folder) => app.open_folder_now(folder),
+            Some(folder) => {
+                app.open_folder_now(folder);
+                app.show_startup_view();
+            }
             None => app.show_startup_view(),
         }
         app.set_activation(token);

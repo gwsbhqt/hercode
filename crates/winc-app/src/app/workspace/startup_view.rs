@@ -18,17 +18,18 @@ impl App {
     /// 新建的未命名文件由之后打开的第一个文件或目录替换（见 [`App::startup_file_index`]）。终端
     /// 只记入 `opening`，窗口创建后首次空闲时打开（见 [`App::open_startup_terminal`]）。
     pub(crate) fn show_startup_view(&mut self) {
-        let empty = self.editor.root().is_none() && self.editor.tab_count() == 0;
-        if !empty {
-            return;
-        }
+        let no_tabs = self.editor.tab_count() == 0;
+        let empty = self.editor.root().is_none() && no_tabs;
         match self.startup_view() {
             StartupView::StartPage => {}
-            StartupView::NewFile => {
+            StartupView::NewFile if empty => {
                 self.new_file();
                 self.startup_file = self.editor.active().map(|doc| doc.id);
             }
-            StartupView::Terminal => self.opening.terminal = true,
+            StartupView::NewFile => {}
+            // HerCode：打开项目目录但没有已恢复标签时，同样在主区域直接打开该目录的终端。
+            StartupView::Terminal if no_tabs => self.opening.terminal = true,
+            StartupView::Terminal => {}
         }
     }
 
@@ -48,8 +49,8 @@ impl App {
             return;
         }
         let terminals = self.terminal.all_tabs().next().is_some() || !self.terminal.want.is_empty();
-        let empty = self.editor.root().is_none() && self.editor.tab_count() == 0;
-        if empty && !terminals && !self.frame.bench.silent() {
+        let no_tabs = self.editor.tab_count() == 0;
+        if no_tabs && !terminals && !self.frame.bench.silent() {
             self.new_editor_terminal(None);
         }
     }
