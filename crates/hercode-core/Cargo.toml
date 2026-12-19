@@ -1,0 +1,14 @@
+[package]
+name = "hercode-core"
+description = "herdr-core (hc) framed wire client, agent state tracker, and winc-pty bridge for HerCode."
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[dependencies]
+winc-config.workspace = true
+winc-pty.workspace = true
+
+[lints]
+workspace = true

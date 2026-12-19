@@ -1163,6 +1163,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
+name = "hercode-core"
+version = "0.0.0"
+dependencies = [
+ "winc-config",
+ "winc-pty",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3330,6 +3338,7 @@ dependencies = [
  "cpui-icons",
  "cpui-render",
  "ed25519-dalek",
+ "hercode-core",
  "libc",
  "notify",
  "objc2 0.6.5",

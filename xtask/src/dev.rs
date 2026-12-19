@@ -32,6 +32,7 @@ const LAYERS: &[(&str, &[&str])] = &[
     (
         "winc-app",
         &[
+            "hercode-core",
             "winc-backend",
             "winc-config",
             "winc-core",
@@ -73,6 +74,7 @@ const LAYERS: &[(&str, &[&str])] = &[
             "winc-syntax",
         ],
     ),
+    ("hercode-core", &["winc-config", "winc-pty"]),
     ("winc-config", &["winc-backend", "winc-i18n", "winc-syntax"]),
     ("winc-preview", &["winc-backend", "winc-core", "winc-i18n"]),
     ("winc-syntax", &["winc-core"]),

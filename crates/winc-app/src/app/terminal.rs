@@ -49,6 +49,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use cpui_render::{Color, Rect};
 use winc_config::{OptionAsMeta, TerminalGroup, TerminalSession};
 use winc_i18n::t;
+use hercode_core::TerminalClient;
 use winc_pty::client::{Client, Poll};
 use winc_pty::input::{self, Key as TermKey, Mods};
 use winc_pty::protocol::{Event, FromHelper, MAGIC, Modes, Size, Theme, ToHelper, VERSION};
@@ -209,7 +210,7 @@ pub(crate) struct TerminalPanel {
     /// 测试里没有窗口、没有时钟：设置后面板的动画都停在这一时刻。
     #[cfg(test)]
     pub frozen: Option<Duration>,
-    client: Option<Client>,
+    pub(in crate::app) client: Option<TerminalClient>,
     /// 辅助进程握过手了，可以新建终端。
     ready: bool,
     /// 各终端标签；分栏时是正在用的一栏的（见 [`groups`]）。
@@ -480,7 +481,7 @@ impl TerminalPanel {
 
 /// 把标签 `tab` 里各终端攒着的额度发出去：拆分出的终端和前台的一样在眼前，都要拿到新的帧，
 /// 否则它们停在拆分前的画面上，变窄后重排的屏幕也收不到。
-pub(super) fn send_credit(client: &Client, tab: &mut TermTab) {
+pub(super) fn send_credit(client: &TerminalClient, tab: &mut TermTab) {
     let credit = |pane: &mut TermTab| {
         if std::mem::take(&mut pane.credit_due) {
             client.send(&ToHelper::Credit { tab: pane.id });

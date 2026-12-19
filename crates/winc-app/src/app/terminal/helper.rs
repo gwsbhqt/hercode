@@ -116,7 +116,7 @@ impl App {
     ///
     /// 终端标签在握手以后、知道面板尺寸时再建
     /// （[`App::sync_terminal`]）。
-    pub(super) fn start_terminal(&mut self) {
+    pub(in crate::app) fn start_terminal(&mut self) {
         self.detect_terminal_shells();
         if self.terminal.client.is_some() {
             return;
@@ -126,21 +126,29 @@ impl App {
             self.terminal.error = Some(winc_i18n::t!("terminal-needs-conpty").into());
             return;
         }
-        let Some(path) = helper_path() else {
-            eprintln!("winc: 未找到 winc-pty（开发环境下请先运行 cargo build -p winc-pty）");
-            self.terminal.error = Some(winc_i18n::t!("terminal-helper-missing").into());
-            return;
-        };
         let proxy = self.link.proxy.clone();
         let wake = move || {
             if let Some(proxy) = &proxy {
                 let _ = proxy.send_event(UserEvent::Terminal);
             }
         };
+        if std::env::var_os("HERCODE_LOCAL_PTY").is_none()
+            && let Ok(bridge) = hercode_core::HcBridge::start(wake.clone())
+        {
+            bridge.send(&ToHelper::Theme(theme_colors(&self.terminal_palette())));
+            self.terminal.client = Some(TerminalClient::Herdr(bridge));
+            self.terminal.error = None;
+            return;
+        }
+        let Some(path) = helper_path() else {
+            eprintln!("winc: 未找到 winc-pty（开发环境下请先运行 cargo build -p winc-pty）");
+            self.terminal.error = Some(winc_i18n::t!("terminal-helper-missing").into());
+            return;
+        };
         match Client::start(&path, wake) {
             Ok(client) => {
                 client.send(&ToHelper::Theme(theme_colors(&self.terminal_palette())));
-                self.terminal.client = Some(client);
+                self.terminal.client = Some(TerminalClient::Local(client));
                 // 与辅助进程握手并行，不阻塞界面。ssh 必须在进程启动前拿到代理套接字。
                 if self.waiting_for_agent() {
                     let shell = self.format.formatter.shell().clone();

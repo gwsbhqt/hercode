@@ -1,0 +1,594 @@
+//! Drop-in `winc_pty::client::Client` counterpart backed by `herdr-core` (`hc`).
+//!
+//! Runs a dedicated single-threaded worker owning `winc_pty::Terminal` instances (since
+//! `Terminal` is intentionally `!Send`), feeding raw `hc` attach byte streams into them and
+//! emitting `FromHelper` messages back to `winc-app`.
+//!
+//! Closing a tab or exiting HerCode only detaches the viewer channel (`FrameKind::Close`);
+//! underlying `hc` terminals stay alive with `keep: true` and `die_with_parent: false`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+
+use winc_pty::Terminal;
+use winc_pty::client::{Client, Poll};
+use winc_pty::protocol::{FromHelper, MAGIC, Size, StartFailure, Theme, ToHelper, VERSION};
+
+use crate::client::{AgentInfo, ChannelEvent, HcClient};
+use crate::socket;
+use crate::wire::CREDIT_THRESHOLD;
+
+struct TabSession {
+    address: String,
+    channel: u32,
+    term: Terminal,
+    credit: bool,
+    unacked_bytes: usize,
+}
+
+enum Cmd {
+    ToHelper(ToHelper),
+    AttachExisting {
+        tab: u16,
+        address: String,
+        size: Size,
+        scrollback: u32,
+    },
+    Opened {
+        tab: u16,
+        address: String,
+        channel: u32,
+        size: Size,
+        scrollback: u32,
+    },
+    OpenFailed {
+        tab: u16,
+        program: String,
+        error: String,
+    },
+    Stream {
+        tab: u16,
+        event: ChannelEvent,
+    },
+    StopWorker,
+}
+
+struct CmdQueue {
+    items: Mutex<VecDeque<Cmd>>,
+    cv: Condvar,
+}
+
+impl CmdQueue {
+    fn new() -> Self {
+        Self {
+            items: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, cmd: Cmd) {
+        let mut guard = self.items.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push_back(cmd);
+        self.cv.notify_one();
+    }
+
+    fn pop(&self) -> Cmd {
+        let mut guard = self.items.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(cmd) = guard.pop_front() {
+                return cmd;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Persistent `herdr-core`-backed terminal bridge speaking `ToHelper` / `FromHelper`.
+pub struct HcBridge {
+    hc: HcClient,
+    cmds: Arc<CmdQueue>,
+    inbox: Arc<Mutex<VecDeque<FromHelper>>>,
+    tab_addrs: Arc<Mutex<HashMap<u16, String>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Drop for HcBridge {
+    fn drop(&mut self) {
+        self.cmds.push(Cmd::StopWorker);
+    }
+}
+
+impl HcBridge {
+    /// Connect to `herdr-core` (starting the daemon if installed and stopped) and subscribe to
+    /// live agent/terminal events.
+    pub fn start(wake: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
+        let sock = socket::ensure_server_running()
+            .ok_or_else(|| "herdr-core (hc) not available".to_owned())?;
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let wake_for_hc = Arc::clone(&wake);
+        let hc = HcClient::connect(&sock, move || wake_for_hc())
+            .map_err(|e| format!("hc connect failed: {e}"))?;
+        let _ = hc.list_terminals();
+        let _ = hc.subscribe_events();
+
+        let mut initial = VecDeque::new();
+        initial.push_back(FromHelper::Hello {
+            magic: MAGIC,
+            version: VERSION,
+            build: "hercode-core (hc)".to_owned(),
+        });
+        let cmds = Arc::new(CmdQueue::new());
+        let inbox = Arc::new(Mutex::new(initial));
+        let tab_addrs = Arc::new(Mutex::new(HashMap::new()));
+
+        let w_hc = hc.clone();
+        let w_cmds = Arc::clone(&cmds);
+        let w_inbox = Arc::clone(&inbox);
+        let w_addrs = Arc::clone(&tab_addrs);
+        let w_wake = Arc::clone(&wake);
+        thread::Builder::new()
+            .name("hercode-hc-bridge".into())
+            .spawn(move || worker_loop(w_hc, w_cmds, w_inbox, w_addrs, w_wake))
+            .map_err(|e| format!("spawn hc bridge failed: {e}"))?;
+
+        wake();
+        Ok(Self {
+            hc,
+            cmds,
+            inbox,
+            tab_addrs,
+            wake,
+        })
+    }
+
+    pub fn hc(&self) -> &HcClient {
+        &self.hc
+    }
+
+    pub fn agents(&self) -> (u64, Vec<AgentInfo>) {
+        self.hc.agents_snapshot()
+    }
+
+    pub fn address_of(&self, tab: u16) -> Option<String> {
+        self.tab_addrs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tab)
+            .cloned()
+    }
+
+    pub fn tab_for_address(&self, address: &str) -> Option<u16> {
+        self.tab_addrs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(_, addr)| addr.as_str() == address)
+            .map(|(tab, _)| *tab)
+    }
+
+    /// Attach an existing `hc` terminal (`address`) to tab id `tab` asynchronously.
+    pub fn attach_existing(&self, tab: u16, address: String, size: Size, scrollback: u32) {
+        self.cmds.push(Cmd::AttachExisting {
+            tab,
+            address,
+            size,
+            scrollback,
+        });
+    }
+
+    pub fn send(&self, message: &ToHelper) {
+        self.cmds.push(Cmd::ToHelper(message.clone()));
+    }
+
+    pub fn poll(&self) -> Poll {
+        let mut guard = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(msg) = guard.pop_front() {
+            return Poll::Message(msg);
+        }
+        if self.hc.is_closed() {
+            return Poll::Closed;
+        }
+        Poll::Empty
+    }
+
+    pub fn wake(&self) {
+        (self.wake)();
+    }
+}
+
+fn push_msg(inbox: &Mutex<VecDeque<FromHelper>>, wake: &(dyn Fn() + Send + Sync), msg: FromHelper) {
+    inbox
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back(msg);
+    wake();
+}
+
+fn spawn_open(
+    hc: HcClient,
+    cmds: Arc<CmdQueue>,
+    tab: u16,
+    existing_address: Option<String>,
+    cwd: Option<String>,
+    argv: Option<Vec<String>>,
+    size: Size,
+    scrollback: u32,
+) {
+    let _ = thread::Builder::new()
+        .name(format!("hercode-hc-open-{tab}"))
+        .spawn(move || {
+            let address = match existing_address {
+                Some(addr) => addr,
+                None => match hc.run_terminal(
+                    cwd.as_deref(),
+                    argv,
+                    size.cols.max(1),
+                    size.rows.max(1),
+                ) {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        cmds.push(Cmd::OpenFailed {
+                            tab,
+                            program: "herdr-core".to_owned(),
+                            error: err,
+                        });
+                        return;
+                    }
+                },
+            };
+            let stream_cmds = Arc::clone(&cmds);
+            let sink = Arc::new(move |event: ChannelEvent| {
+                stream_cmds.push(Cmd::Stream { tab, event });
+            });
+            match hc.attach(&address, size.cols.max(1), size.rows.max(1), 1000, sink) {
+                Ok(channel) => cmds.push(Cmd::Opened {
+                    tab,
+                    address,
+                    channel,
+                    size,
+                    scrollback,
+                }),
+                Err(err) => cmds.push(Cmd::OpenFailed {
+                    tab,
+                    program: format!("hc:{address}"),
+                    error: err,
+                }),
+            }
+        });
+}
+
+fn worker_loop(
+    hc: HcClient,
+    cmds: Arc<CmdQueue>,
+    inbox: Arc<Mutex<VecDeque<FromHelper>>>,
+    tab_addrs: Arc<Mutex<HashMap<u16, String>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    let mut tabs: HashMap<u16, TabSession> = HashMap::new();
+    let mut theme: Option<Theme> = None;
+
+    loop {
+        match cmds.pop() {
+            Cmd::StopWorker => {
+                // Detach viewer channels without killing underlying `hc` sessions.
+                for (_, session) in tabs.drain() {
+                    hc.detach_channel(session.channel);
+                }
+                tab_addrs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
+                break;
+            }
+            Cmd::AttachExisting {
+                tab,
+                address,
+                size,
+                scrollback,
+            } => {
+                spawn_open(
+                    hc.clone(),
+                    Arc::clone(&cmds),
+                    tab,
+                    Some(address),
+                    None,
+                    None,
+                    size,
+                    scrollback,
+                );
+            }
+            Cmd::Opened {
+                tab,
+                address,
+                channel,
+                size,
+                scrollback,
+            } => {
+                let mut term = Terminal::new(
+                    size.cols.max(1) as usize,
+                    size.rows.max(1) as usize,
+                    scrollback as usize,
+                );
+                if let Some(t) = theme {
+                    term.set_theme(Some(t));
+                }
+                tab_addrs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(tab, address.clone());
+                tabs.insert(
+                    tab,
+                    TabSession {
+                        address: address.clone(),
+                        channel,
+                        term,
+                        credit: true,
+                        unacked_bytes: 0,
+                    },
+                );
+                push_msg(&inbox, &*wake, FromHelper::Process { tab, name: address });
+            }
+            Cmd::OpenFailed {
+                tab,
+                program,
+                error,
+            } => {
+                push_msg(
+                    &inbox,
+                    &*wake,
+                    FromHelper::Failed {
+                        tab,
+                        reason: StartFailure::Refused,
+                        program,
+                        error,
+                    },
+                );
+            }
+            Cmd::Stream {
+                tab,
+                event: ChannelEvent::Data(bytes),
+            } => {
+                let byte_len = bytes.len();
+                let Some(session) = tabs.get_mut(&tab) else {
+                    continue;
+                };
+                session.term.feed(&bytes);
+                let replies = session.term.take_responses();
+                if !replies.is_empty() {
+                    hc.send_automatic_input(session.channel, &replies);
+                }
+                let events = session.term.take_events();
+                let mut emitted = false;
+                if let Some(blocks) = session.term.take_blocks() {
+                    inbox
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push_back(FromHelper::Blocks {
+                            tab,
+                            blocks,
+                            early: false,
+                        });
+                    emitted = true;
+                }
+                for event in events {
+                    inbox
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push_back(FromHelper::Event { tab, event });
+                    emitted = true;
+                }
+                if session.credit
+                    && let Some(frame) = session.term.take_frame()
+                {
+                    session.credit = false;
+                    inbox
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push_back(FromHelper::Frame { tab, frame });
+                    emitted = true;
+                }
+                session.unacked_bytes += byte_len;
+                if session.unacked_bytes >= CREDIT_THRESHOLD {
+                    let consumed = session.unacked_bytes as u32;
+                    session.unacked_bytes = 0;
+                    hc.send_credit(session.channel, consumed);
+                }
+                if emitted {
+                    wake();
+                }
+            }
+            Cmd::Stream {
+                tab,
+                event: ChannelEvent::Closed,
+            } => {
+                if tabs.contains_key(&tab) {
+                    push_msg(&inbox, &*wake, FromHelper::Disconnected { tab });
+                }
+            }
+            Cmd::ToHelper(msg) => match msg {
+                ToHelper::Spawn {
+                    tab,
+                    program,
+                    args,
+                    cwd,
+                    scrollback,
+                    size,
+                    ..
+                } => {
+                    if let Some(addr) = program
+                        .as_deref()
+                        .and_then(|p| std::str::from_utf8(p).ok())
+                        .and_then(|s| s.strip_prefix("__hc_attach__:"))
+                        .filter(|s| !s.is_empty())
+                    {
+                        spawn_open(
+                            hc.clone(),
+                            Arc::clone(&cmds),
+                            tab,
+                            Some(addr.to_owned()),
+                            None,
+                            None,
+                            size,
+                            scrollback,
+                        );
+                        continue;
+                    }
+                    let cwd_str = String::from_utf8_lossy(&cwd).into_owned();
+                    let argv = program.map(|prog| {
+                        let mut v = vec![String::from_utf8_lossy(&prog).into_owned()];
+                        for a in args {
+                            v.push(String::from_utf8_lossy(&a).into_owned());
+                        }
+                        v
+                    });
+                    spawn_open(
+                        hc.clone(),
+                        Arc::clone(&cmds),
+                        tab,
+                        None,
+                        Some(cwd_str),
+                        argv,
+                        size,
+                        scrollback,
+                    );
+                }
+                ToHelper::Input { tab, bytes, .. } => {
+                    if let Some(session) = tabs.get(&tab) {
+                        hc.send_data(session.channel, &bytes);
+                    }
+                }
+                ToHelper::Resize { tab, size } => {
+                    if let Some(session) = tabs.get_mut(&tab) {
+                        session.term.resize_keeping_history(size);
+                        hc.resize(session.channel, size.cols.max(1), size.rows.max(1));
+                        if session.credit
+                            && let Some(frame) = session.term.take_frame()
+                        {
+                            session.credit = false;
+                            push_msg(&inbox, &*wake, FromHelper::Frame { tab, frame });
+                        }
+                    }
+                }
+                ToHelper::Credit { tab } => {
+                    if let Some(session) = tabs.get_mut(&tab) {
+                        if let Some(frame) = session.term.take_frame() {
+                            session.credit = false;
+                            push_msg(&inbox, &*wake, FromHelper::Frame { tab, frame });
+                        } else {
+                            session.credit = true;
+                        }
+                    }
+                }
+                ToHelper::History {
+                    tab,
+                    id,
+                    start,
+                    end,
+                } => {
+                    if let Some(session) = tabs.get(&tab) {
+                        let (actual_start, lines) = session.term.history(start, end);
+                        push_msg(
+                            &inbox,
+                            &*wake,
+                            FromHelper::History {
+                                tab,
+                                id,
+                                start: actual_start,
+                                lines,
+                                more: false,
+                            },
+                        );
+                    }
+                }
+                ToHelper::Output {
+                    tab,
+                    id,
+                    start,
+                    end,
+                } => {
+                    if let Some(session) = tabs.get(&tab) {
+                        let (actual_start, lines) = session.term.lines_between(start, end);
+                        push_msg(
+                            &inbox,
+                            &*wake,
+                            FromHelper::History {
+                                tab,
+                                id,
+                                start: actual_start,
+                                lines,
+                                more: false,
+                            },
+                        );
+                    }
+                }
+                ToHelper::Clear { tab } => {
+                    if let Some(session) = tabs.get_mut(&tab) {
+                        session.term.clear();
+                        if session.credit
+                            && let Some(frame) = session.term.take_frame()
+                        {
+                            session.credit = false;
+                            push_msg(&inbox, &*wake, FromHelper::Frame { tab, frame });
+                        }
+                    }
+                }
+                ToHelper::Close { tab } => {
+                    if let Some(session) = tabs.remove(&tab) {
+                        tab_addrs
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&tab);
+                        hc.detach_channel(session.channel);
+                    }
+                }
+                ToHelper::Stop { tab } => {
+                    if let Some(session) = tabs.get(&tab) {
+                        let addr = session.address.clone();
+                        let kill_hc = hc.clone();
+                        let _ = thread::Builder::new()
+                            .name("hercode-hc-kill".into())
+                            .spawn(move || kill_hc.kill_terminal(&addr));
+                    }
+                }
+                ToHelper::Theme(t) => {
+                    theme = Some(t);
+                    for session in tabs.values_mut() {
+                        session.term.set_theme(Some(t));
+                    }
+                }
+                ToHelper::Record { .. } => {}
+            },
+        }
+    }
+}
+
+/// Unified terminal client handle used by `winc-app`: either `herdr-core` (`hc`) or local
+/// `winc-pty` helper fallback.
+pub enum TerminalClient {
+    Local(Client),
+    Herdr(HcBridge),
+}
+
+impl TerminalClient {
+    pub fn send(&self, message: &ToHelper) {
+        match self {
+            Self::Local(c) => c.send(message),
+            Self::Herdr(h) => h.send(message),
+        }
+    }
+
+    pub fn poll(&self) -> Poll {
+        match self {
+            Self::Local(c) => c.poll(),
+            Self::Herdr(h) => h.poll(),
+        }
+    }
+
+    pub fn as_herdr(&self) -> Option<&HcBridge> {
+        match self {
+            Self::Herdr(h) => Some(h),
+            Self::Local(_) => None,
+        }
+    }
+}
