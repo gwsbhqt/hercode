@@ -135,6 +135,8 @@ pub enum SidebarView {
     ///
     /// 只在 Git 模块开着、目录在仓库里时有。
     Commit,
+    /// HerCode 多 Agent 状态与持久会话视图（由 `herdr-core` 驱动）。
+    Agents,
 }
 
 impl SidebarView {
@@ -148,6 +150,7 @@ impl SidebarView {
             SidebarView::Commit => {
                 with_key(t!("workspace-sidebar-commit"), Some(Action::ShowCommit))
             }
+            SidebarView::Agents => "Agents".to_owned(),
         }
     }
 }
@@ -178,7 +181,7 @@ pub(in crate::layout) fn first_button_x(icon_width: f32, left_end: f32) -> f32 {
 /// 并留出余量，同时不低于 [`MIN_PANEL_WIDTH`]。
 pub fn min_panel_width(left_end: f32) -> f32 {
     let toggle = first_button_x(icons::SIDEBAR_WIDTH, left_end) + BUTTON;
-    let track = 3.0 * SEGMENT_W + 2.0 * SEGMENT_SPACING + 4.0;
+    let track = 4.0 * SEGMENT_W + 3.0 * SEGMENT_SPACING + 4.0;
     let needed = toggle + SEGMENT_GAP + track + 8.0 + ISLAND_GAP / 2.0 + 3.0;
     needed.ceil().max(MIN_PANEL_WIDTH)
 }

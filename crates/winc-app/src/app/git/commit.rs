@@ -1116,6 +1116,7 @@ impl App {
         if self.git.root.is_some() {
             views.push(crate::layout::SidebarView::Commit);
         }
+        views.push(crate::layout::SidebarView::Agents);
         views
     }
 

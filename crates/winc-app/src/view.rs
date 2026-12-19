@@ -34,6 +34,7 @@ mod editor;
 mod fields;
 mod find_bar;
 mod git;
+mod hercode;
 mod overlays;
 mod plugin_buttons;
 mod plugin_input;

@@ -504,6 +504,7 @@ impl App {
                 SidebarView::Files => self.show_files(),
                 SidebarView::Search => self.show_global_search(false, None),
                 SidebarView::Commit => self.show_commit(),
+                SidebarView::Agents => self.show_agents(),
             }
 
             return true;
@@ -519,6 +520,13 @@ impl App {
             }
             self.click_outline(x, y);
             return true;
+        }
+
+        if self.panels.sidebar.view == SidebarView::Agents && y >= self.panel_rect().y {
+            if self.on_sidebar_splitter(x, y) {
+                return false;
+            }
+            return self.click_agents_view(x, y);
         }
 
         if self.commit_shown() && y >= self.panel_rect().y {
