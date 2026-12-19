@@ -21,6 +21,7 @@ mod field;
 mod frame_log;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod gnome;
+mod icon_theme;
 mod icons;
 mod instance;
 mod keymap;

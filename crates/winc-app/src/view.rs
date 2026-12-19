@@ -864,11 +864,40 @@ fn draw_file_icon(
     file_name: &str,
     clip: Rect,
 ) -> f32 {
+    if crate::icon_theme::draw_file(frame, (x + icons::FILE_WIDTH / 2.0, cy), file_name, clip) {
+        return x + icons::FILE_WIDTH;
+    }
     let (glyph, color) = p.file_icon(file_name);
     // 不取整：文件图标均由线条构成，`cy` 本身落在半像素上（[`icon_center_y`]）；取整上沿会使图标
     // 比同一行的侧栏开关、修改圆点、加号低约半个像素。
     icons::file(frame, (x, cy - 7.5), glyph, color, clip);
     x + icons::FILE_WIDTH
+}
+
+/// 绘制文件夹图标；启用了图标主题时按文件夹名与开合状态绘制彩色 SVG，否则回退到内建线条图标。
+fn draw_folder_icon(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    (x, top): (f32, f32),
+    folder_name: &str,
+    open: bool,
+    is_root: bool,
+    clip: Rect,
+) {
+    let name = folder_name
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(folder_name);
+    if !crate::icon_theme::draw_folder(
+        frame,
+        (x + icons::FOLDER_WIDTH / 2.0, top + 6.0),
+        name,
+        open,
+        is_root,
+        clip,
+    ) {
+        icons::folder(frame, (x, top), open, p.folder, clip);
+    }
 }
 
 fn center(rect: Rect) -> (f32, f32) {

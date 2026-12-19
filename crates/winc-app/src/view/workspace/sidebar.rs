@@ -691,7 +691,15 @@ fn draw_tree_entry(
 
     if entry.kind == EntryKind::Dir {
         let top = (cy - 6.0).round();
-        icons::folder(frame, (x, top), entry.expanded, p.folder, clip);
+        draw_folder_icon(
+            frame,
+            p,
+            (x, top),
+            &entry.name,
+            entry.expanded,
+            false,
+            clip,
+        );
     } else {
         draw_file_icon(frame, p, (x + 1.5, cy), &entry.name, clip);
     }
@@ -911,7 +919,15 @@ fn draw_name_input(
     };
 
     if kind == EntryKind::Dir {
-        icons::folder(frame, (x, (cy - 6.0).round()), open, p.folder, row_clip);
+        draw_folder_icon(
+            frame,
+            p,
+            (x, (cy - 6.0).round()),
+            entry.field.text(),
+            open,
+            false,
+            row_clip,
+        );
     } else {
         draw_file_icon(frame, p, (x + 1.5, cy), entry.field.text(), row_clip);
     }

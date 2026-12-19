@@ -215,6 +215,7 @@ pub(super) const TOP_LEVEL: &[Field] = &[
     },
     string_field!("lightTheme", light_theme),
     string_field!("darkTheme", dark_theme),
+    string_field!("iconTheme", icon_theme),
     Field {
         key: "language",
         hint: Hint::String,

@@ -249,6 +249,8 @@ pub struct Config {
     pub light_theme: Option<String>,
     /// 深色外观时用的主题（主题的名字，如 `ember`）；没写时用默认的。
     pub dark_theme: Option<String>,
+    /// 图标主题名（对应配置目录下 `icon-themes/<名称>`）；未设置时使用内建线条图标。
+    pub icon_theme: Option<String>,
     /// 界面语言：`auto` 跟随系统的首选语言，或语言标签（如 `en-US`）指定一种语言。
     pub language: Option<LocaleChoice>,
     /// Markdown 预览是否联网加载网址的图片（README 里的徽章、截图），默认为是。

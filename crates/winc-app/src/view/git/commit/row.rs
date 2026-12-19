@@ -347,7 +347,15 @@ fn draw_dir_row(
     r.checkbox(app, frame, dir_check, cy, state);
     // 目录和文件的图标在同一列（宽 `FOLDER_WIDTH`）里居中，名字从同一处开始，
     // 两种行排得整齐。
-    icons::folder(frame, (icon_x, (cy - 6.0).round()), open, p.folder, list);
+    draw_folder_icon(
+        frame,
+        p,
+        (icon_x, (cy - 6.0).round()),
+        dir.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+        open,
+        false,
+        list,
+    );
     // 写全名、收回途中名字画到过渡中的宽度为止，侧栏外的部分由 `draw_commit_overflow`
     // 继续画。
     let name_end = if wanted || retracting {

@@ -82,11 +82,13 @@ pub(super) fn draw_other_rows(
                         list,
                     );
                     let icon_x = arrow + check_gap(app) + ICON;
-                    icons::folder(
+                    draw_folder_icon(
                         frame,
+                        &app.palette,
                         (icon_x, (cy - 6.0).round()),
+                        label,
                         open,
-                        app.palette.folder,
+                        false,
                         list,
                     );
                     let text_x = icon_x + icons::FOLDER_WIDTH + LABEL_GAP;
@@ -641,7 +643,7 @@ fn draw_other_file(
     let icon_x = check + ICON;
     let text_x = icon_x + icons::FOLDER_WIDTH + LABEL_GAP;
     if is_dir {
-        icons::folder(frame, (icon_x, (cy - 6.0).round()), false, p.folder, list);
+        draw_folder_icon(frame, p, (icon_x, (cy - 6.0).round()), &name, false, false, list);
     } else {
         let inset = (icons::FOLDER_WIDTH - icons::FILE_WIDTH) / 2.0;
         draw_file_icon(frame, p, (icon_x + inset, cy), &name, list);

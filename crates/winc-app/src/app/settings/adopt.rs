@@ -27,6 +27,9 @@ impl App {
                 || old.terminal_font_weight != new.terminal_font_weight);
         let theme = (old.theme != new.theme || old.dark_theme != new.dark_theme)
             || old.light_theme != new.light_theme;
+        if old.icon_theme != new.icon_theme {
+            crate::icon_theme::set_active(new.icon_theme.as_deref());
+        }
         let tab_width = (old.tab_width != new.tab_width)
             .then_some(new.tab_width)
             .flatten();

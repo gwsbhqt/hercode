@@ -63,6 +63,11 @@ pub(crate) fn import_missing(into: &Path, sources: [(Option<PathBuf>, &str); 2])
     copied
 }
 
+/// 返回存放用户图标主题的目录（`<config_dir>/icon-themes`）；无法确定配置目录时返回 `None`。
+pub fn icon_themes_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("icon-themes"))
+}
+
 /// 返回 winc 的配置目录：便携版为便携数据目录（见 [`portable_dir`]），否则为用户目录中的配置
 /// 目录，规则与 [`config_path`](crate::config_path) 相同；无法确定用户目录时返回 `None`。
 pub(crate) fn config_dir() -> Option<PathBuf> {

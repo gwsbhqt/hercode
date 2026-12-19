@@ -526,7 +526,7 @@ fn draw_dir_row(
     };
     let angle = turned * std::f32::consts::FRAC_PI_2;
     icons::chevron_turned(frame, (arrow, cy), 6.0, angle, p.text_dim, clip);
-    icons::folder(frame, (icon, (cy - 6.0).round()), *open, p.folder, clip);
+    draw_folder_icon(frame, p, (icon, (cy - 6.0).round()), label, *open, false, clip);
     draw_laid(
         app,
         frame,
