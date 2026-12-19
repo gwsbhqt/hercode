@@ -60,3 +60,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 echo "Built $APP"
+
+CLI_LINK="$HOME/.local/bin/hercode"
+mkdir -p "$HOME/.local/bin"
+if [[ -L "$CLI_LINK" || ! -e "$CLI_LINK" ]]; then
+  ln -sfn "$APP/Contents/MacOS/HerCode" "$CLI_LINK"
+  echo "Linked $CLI_LINK -> $APP/Contents/MacOS/HerCode"
+else
+  echo "Note: $CLI_LINK exists and is not a symlink; leaving it untouched." >&2
+fi

@@ -7,6 +7,7 @@
 #![allow(missing_docs)]
 
 pub mod bridge;
+pub mod cli;
 pub mod client;
 pub mod socket;
 pub mod wire;

@@ -4,5 +4,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    if let Some(code) = winc_app::hercode_cli() {
+        std::process::exit(code);
+    }
     winc_app::run();
 }

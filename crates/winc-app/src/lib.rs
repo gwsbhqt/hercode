@@ -70,6 +70,11 @@ use app::App;
 use bench::Bench;
 use winc::{Envelope, Winc};
 
+/// 分发 HerCode 前置 CLI 子命令（`skill`、`--skill`、`hc`、`install-skill`），在 GUI 初始化前执行。
+pub fn hercode_cli() -> Option<i32> {
+    hercode_core::cli::dispatch(std::env::args_os().skip(1))
+}
+
 /// 运行 winc：按命令行参数或上次的现场打开文件，创建窗口并运行事件循环，直到全部窗口关闭。
 ///
 /// 无需窗口的情形（输出用法或版本、把目标交给已在运行的 winc、参数有误）直接返回或退出进程。
