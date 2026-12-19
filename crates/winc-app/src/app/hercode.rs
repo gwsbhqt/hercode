@@ -14,12 +14,8 @@ use crate::layout::SidebarView;
 pub(crate) const AGENT_ROW_H: f32 = 44.0;
 /// Top header height inside the Agents sidebar panel.
 pub(crate) const AGENT_HEADER_H: f32 = 30.0;
-/// Filter pill strip height under the Agents header.
-pub(crate) const AGENT_FILTER_H: f32 = 26.0;
-/// Bottom quick-action bar height inside the Agents sidebar.
+/// Bottom contextual action bar height (shown only when a code file is open).
 pub(crate) const AGENT_FOOTER_H: f32 = 38.0;
-/// Optional template chip row height above the quick-action bar.
-pub(crate) const AGENT_TEMPLATE_H: f32 = 42.0;
 /// Horizontal indent per parent → child nesting level.
 pub(crate) const AGENT_INDENT: f32 = 14.0;
 
@@ -210,9 +206,6 @@ impl App {
 
     /// Map `(x, y)` inside the Agents sidebar to a stable hover token for instant redraws.
     pub(crate) fn hercode_hover_at(&self, x: f32, y: f32) -> Hover {
-        if self.hercode_refresh_button().contains(x, y) {
-            return Hover::Agents(1);
-        }
         if self.hercode_new_button().contains(x, y) {
             return Hover::Agents(2);
         }
@@ -224,20 +217,6 @@ impl App {
         }
         if self.hercode_show_send_button() && self.hercode_send_button().contains(x, y) {
             return Hover::Agents(3);
-        }
-        if self.hercode_primary_new_button().contains(x, y) {
-            return Hover::Agents(4);
-        }
-        for i in 0..AgentFilter::ALL.len() {
-            if self.hercode_filter_rect(i).contains(x, y) {
-                return Hover::Agents(10 + i);
-            }
-        }
-        let templates = self.hercode_templates();
-        for i in 0..templates.len() {
-            if self.hercode_template_chip(i, templates.len()).contains(x, y) {
-                return Hover::Agents(30 + i);
-            }
         }
         let list_bottom = self.hercode_list_bottom();
         let rows = self.hercode_agent_rows();
@@ -461,7 +440,7 @@ impl App {
         let panel = self.panel_rect();
         Rect::new(
             panel.x + 6.0,
-            panel.y + AGENT_HEADER_H + AGENT_FILTER_H + idx as f32 * AGENT_ROW_H,
+            panel.y + AGENT_HEADER_H + 4.0 + idx as f32 * AGENT_ROW_H,
             (panel.w - 12.0).max(0.0),
             AGENT_ROW_H - 2.0,
         )
@@ -476,52 +455,26 @@ impl App {
     pub(crate) fn hercode_reconnect_button(&self) -> Rect {
         let panel = self.panel_rect();
         let w = (panel.w - 32.0).clamp(80.0, 140.0);
-        Rect::new(panel.x + 12.0, panel.y + 96.0, w, 28.0)
+        Rect::new(panel.x + 12.0, panel.y + 68.0, w, 28.0)
     }
 
     pub(crate) fn hercode_list_bottom(&self) -> f32 {
         let panel = self.panel_rect();
-        if !self.hercode_connected() {
-            return panel.bottom() - 8.0;
-        }
-        let tpl_h = if self.hercode_templates().is_empty() {
-            0.0
+        if self.hercode_show_send_button() {
+            panel.bottom() - AGENT_FOOTER_H
         } else {
-            AGENT_TEMPLATE_H
-        };
-        panel.bottom() - AGENT_FOOTER_H - tpl_h
-    }
-
-    pub(crate) fn hercode_template_chip(&self, idx: usize, count: usize) -> Rect {
-        let panel = self.panel_rect();
-        let y = panel.bottom() - AGENT_FOOTER_H - 22.0;
-        let total = (panel.w - 16.0).max(0.0);
-        let gap = 4.0;
-        let n = count.max(1) as f32;
-        let w = ((total - gap * (n - 1.0)) / n).max(0.0);
-        Rect::new(panel.x + 8.0 + idx as f32 * (w + gap), y, w, 22.0)
+            panel.bottom() - 8.0
+        }
     }
 
     pub(crate) fn hercode_send_button(&self) -> Rect {
         let panel = self.panel_rect();
-        let w = ((panel.w - 20.0) * 0.54).max(0.0);
-        Rect::new(panel.x + 8.0, panel.bottom() - AGENT_FOOTER_H + 6.0, w, 26.0)
-    }
-
-    pub(crate) fn hercode_primary_new_button(&self) -> Rect {
-        let panel = self.panel_rect();
-        if self.hercode_show_send_button() {
-            let send = self.hercode_send_button();
-            let w = (panel.right() - 8.0 - (send.right() + 4.0)).max(0.0);
-            Rect::new(send.right() + 4.0, send.y, w, 26.0)
-        } else {
-            Rect::new(
-                panel.x + 8.0,
-                panel.bottom() - AGENT_FOOTER_H + 6.0,
-                (panel.w - 16.0).max(0.0),
-                26.0,
-            )
-        }
+        Rect::new(
+            panel.x + 8.0,
+            panel.bottom() - AGENT_FOOTER_H + 6.0,
+            (panel.w - 16.0).max(0.0),
+            26.0,
+        )
     }
 
     pub(crate) fn hercode_row_kill_button(&self, row: Rect) -> Rect {
@@ -618,11 +571,6 @@ impl App {
 
     /// Handle clicks inside the Agents sidebar body.
     pub(in crate::app) fn click_agents_view(&mut self, x: f32, y: f32) -> bool {
-        if self.hercode_refresh_button().contains(x, y) {
-            self.ensure_hercode_connected();
-            self.request_redraw();
-            return true;
-        }
         if self.hercode_new_button().contains(x, y) {
             self.new_editor_terminal(Some("__hc_new__".to_owned()));
             return true;
@@ -638,24 +586,6 @@ impl App {
         if self.hercode_show_send_button() && self.hercode_send_button().contains(x, y) {
             self.hercode_send_editor_context();
             return true;
-        }
-        if self.hercode_primary_new_button().contains(x, y) {
-            self.new_editor_terminal(Some("__hc_new__".to_owned()));
-            return true;
-        }
-        let templates = self.hercode_templates();
-        for (i, tpl) in templates.iter().enumerate() {
-            if self.hercode_template_chip(i, templates.len()).contains(x, y) {
-                self.hercode_launch_template(tpl);
-                return true;
-            }
-        }
-        for (i, filter) in AgentFilter::ALL.into_iter().enumerate() {
-            if self.hercode_filter_rect(i).contains(x, y) {
-                FILTER.store(filter as u8, Ordering::Relaxed);
-                self.request_redraw();
-                return true;
-            }
         }
         let list_bottom = self.hercode_list_bottom();
         let rows = self.hercode_agent_rows();

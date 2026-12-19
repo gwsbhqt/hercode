@@ -4,7 +4,6 @@ use cpui_render::{Color, Font, Rect, Stroke};
 use hercode_core::AgentStatus;
 
 use super::*;
-use crate::app::hercode::AgentFilter;
 
 const AMBER_ATTENTION: Color = Color::hex(0xD9822B);
 const SAGE_WORKING: Color = Color::hex(0x5B9A74);
@@ -59,24 +58,15 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
     let rows = app.hercode_agent_rows();
     let total = app.hercode_agents().len();
     let connected = app.hercode_connected();
-    let active_filter = app.hercode_filter();
     let mouse = app.mouse();
 
-    // Header row: live indicator dot + `会话 (N)` + `↻` refresh + `+` new terminal.
-    let dot_r = 3.0;
-    let status_dot_c = if connected { SAGE_WORKING } else { CLAY_FINISHED };
-    frame.rect_clipped(
-        Rect::new(clip.x + 12.0, clip.y + 15.0 - dot_r, dot_r * 2.0, dot_r * 2.0),
-        dot_r,
-        status_dot_c,
-        clip,
-    );
+    // Minimal header: `会话 (N)` + single `+` action (matches Files sidebar restraint).
     let header_title = if connected {
         format!("会话 ({total})")
     } else {
         "会话 · 未连接".to_owned()
     };
-    let header_rect = Rect::new(clip.x + 24.0, clip.y, (clip.w - 80.0).max(0.0), 30.0);
+    let header_rect = Rect::new(clip.x + 12.0, clip.y, (clip.w - 48.0).max(0.0), 30.0);
     label(
         frame,
         app,
@@ -87,40 +77,11 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         clip,
     );
 
-    let refresh = app.hercode_refresh_button();
-    if refresh.contains(mouse.0, mouse.1) {
-        frame.rect_clipped(refresh, RADIUS_ROW, p.hover, clip);
-    }
-    icons::refresh(frame, center(refresh), p.text_muted, clip);
-
     let add = app.hercode_new_button();
     if add.contains(mouse.0, mouse.1) {
         frame.rect_clipped(add, RADIUS_ROW, p.hover, clip);
     }
     icons::plus(frame, center(add), 10.0, p.text_muted, clip);
-
-    // Filter pill bar (`全部` / `待办` / `运行` / `当前`).
-    for (i, filter) in AgentFilter::ALL.into_iter().enumerate() {
-        let pill = app.hercode_filter_rect(i);
-        let on = filter == active_filter;
-        let hovered = pill.contains(mouse.0, mouse.1);
-        if on {
-            frame.rect_clipped(pill, 4.0, p.selected, clip);
-        } else if hovered {
-            frame.rect_clipped(pill, 4.0, p.hover, clip);
-        }
-        let text = filter.label();
-        let tw = frame.measure(Font::ui(app.fonts.ui_small), text);
-        let tx = (pill.x + (pill.w - tw) / 2.0).round();
-        let tc = if on {
-            p.text
-        } else if filter == AgentFilter::Attention && app.hercode_attention_count() > 0 {
-            AMBER_ATTENTION
-        } else {
-            p.text_muted
-        };
-        label(frame, app, app.fonts.ui_small, (tx, pill), text, tc, clip);
-    }
 
     let list_bottom = app.hercode_list_bottom();
     let target = app.hercode_target();
@@ -130,7 +91,7 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     if !connected {
-        let empty_rect = Rect::new(clip.x + 12.0, clip.y + 66.0, (clip.w - 24.0).max(0.0), 22.0);
+        let empty_rect = Rect::new(clip.x + 12.0, clip.y + 40.0, (clip.w - 24.0).max(0.0), 22.0);
         label(
             frame,
             app,
@@ -163,12 +124,8 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
     }
 
     if rows.is_empty() {
-        let msg = if total == 0 {
-            "暂无会话，点下方按钮新建"
-        } else {
-            "当前筛选下没有会话"
-        };
-        let empty_rect = Rect::new(clip.x + 12.0, clip.y + 68.0, (clip.w - 24.0).max(0.0), 24.0);
+        let msg = "暂无会话，点右上角 + 新建";
+        let empty_rect = Rect::new(clip.x + 12.0, clip.y + 40.0, (clip.w - 24.0).max(0.0), 24.0);
         label(
             frame,
             app,
@@ -335,58 +292,19 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         );
     }
 
-    // Hairline divider separating session list from footer controls.
-    let div_y = list_bottom - 2.0;
-    frame.stroke(
-        &[Stroke::Line(clip.x + 8.0, div_y, clip.right() - 8.0, div_y)],
-        1.0,
-        p.border,
-        clip,
-    );
-
-    // Optional template chips row (`debugger` / `implementer` / `reviewer`) — clicks open live tab.
-    let templates = app.hercode_templates();
-    if !templates.is_empty() {
-        let lbl_y = clip.bottom() - crate::app::hercode::AGENT_FOOTER_H - 40.0;
-        let lbl_rect = Rect::new(clip.x + 10.0, lbl_y, (clip.w - 20.0).max(0.0), 16.0);
-        label(
-            frame,
-            app,
-            app.fonts.ui_small,
-            (lbl_rect.x, lbl_rect),
-            "快速启动 Agent",
-            p.text_muted,
-            clip,
-        );
-    }
-    for (i, tpl) in templates.iter().enumerate() {
-        let chip = app.hercode_template_chip(i, templates.len());
-        let hovered = chip.contains(mouse.0, mouse.1);
-        frame.rect_clipped(
-            chip,
-            4.0,
-            if hovered { p.selected } else { p.hover },
-            clip,
-        );
-        let tw = frame.measure(Font::ui(app.fonts.ui_small), tpl);
-        let tx = (chip.x + (chip.w - tw) / 2.0).round();
-        label(
-            frame,
-            app,
-            app.fonts.ui_small,
-            (tx, chip),
-            tpl,
-            if hovered { p.text } else { p.text_muted },
-            clip,
-        );
-    }
-
-    // Adaptive bottom action strip: show `发送选区 → tXX` only when a code file is open.
+    // Contextual footer: only appears when a code file is open in the editor.
     if app.hercode_show_send_button() {
+        let div_y = list_bottom - 2.0;
+        frame.stroke(
+            &[Stroke::Line(clip.x + 8.0, div_y, clip.right() - 8.0, div_y)],
+            1.0,
+            p.border,
+            clip,
+        );
         let send_btn = app.hercode_send_button();
         let send_label = match &target {
-            Some(addr) => format!("发选区 → {addr}"),
-            None => "发选区".to_owned(),
+            Some(addr) => format!("发送当前代码 → {addr}"),
+            None => "发送当前代码".to_owned(),
         };
         let hovered = send_btn.contains(mouse.0, mouse.1);
         frame.rect_clipped(
@@ -410,23 +328,4 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             clip,
         );
     }
-    let new_btn = app.hercode_primary_new_button();
-    let new_hovered = new_btn.contains(mouse.0, mouse.1);
-    frame.rect_clipped(
-        new_btn,
-        RADIUS_ROW,
-        if new_hovered { p.selected } else { p.hover },
-        clip,
-    );
-    let new_txt = "+ 新建终端";
-    let tw = frame.measure(Font::ui(app.fonts.ui_small), new_txt);
-    label(
-        frame,
-        app,
-        app.fonts.ui_small,
-        ((new_btn.x + (new_btn.w - tw) / 2.0).round(), new_btn),
-        new_txt,
-        if new_hovered { p.text } else { p.text_muted },
-        clip,
-    );
 }
