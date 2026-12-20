@@ -56,7 +56,7 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
     let p = &*app.palette;
     let clip = app.panel_rect();
     let rows = app.hercode_agent_rows();
-    let total = app.hercode_agents().len();
+    let total = rows.len();
     let connected = app.hercode_connected();
     let mouse = app.mouse();
 
@@ -256,7 +256,13 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
         } else {
             agent.status_detail()
         };
-        let state_tag = if is_open { "已打开" } else { "后台" };
+        let state_tag = if agent.status == AgentStatus::Finished {
+            None
+        } else if is_open {
+            Some("已打开")
+        } else {
+            Some("后台")
+        };
         let extra_loc = if !repo_root.is_empty() && agent.cwd == repo_root {
             None
         } else if !repo_root.is_empty()
@@ -268,10 +274,14 @@ pub(in crate::view) fn draw_agents_view(app: &App, frame: &mut Frame<'_>) {
             let short = agent.short_cwd();
             (short != raw_title).then_some(short)
         };
-        let sub_text = match extra_loc {
-            Some(loc) => format!("{kind_or_status} · {state_tag} · {loc}"),
-            None => format!("{kind_or_status} · {state_tag}"),
-        };
+        let mut parts = vec![kind_or_status];
+        if let Some(tag) = state_tag {
+            parts.push(tag.to_owned());
+        }
+        if let Some(loc) = extra_loc {
+            parts.push(loc);
+        }
+        let sub_text = parts.join(" · ");
         let sub_w = (row.right() - text_x - 6.0).max(0.0);
         let sub = ellipsize(frame, &sub_text, app.fonts.ui_small, sub_w);
         let bot_rect = Rect::new(text_x, row.y + 22.0, sub_w, 16.0);

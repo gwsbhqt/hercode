@@ -282,6 +282,9 @@ impl App {
         let repo_name = self.hercode_repo_name().unwrap_or_default();
 
         let matches = |a: &AgentInfo| -> bool {
+            if a.status == AgentStatus::Finished {
+                return false;
+            }
             match filter {
                 AgentFilter::All => true,
                 AgentFilter::Attention => a.status == AgentStatus::Attention,
